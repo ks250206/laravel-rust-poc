@@ -18,6 +18,7 @@ function accountError(err) {
     : err.message;
 }
 function authScreen(mode = "login") {
+  stopLive();
   modal.close();
   document.body.classList.add("signed-out");
   const registering = mode === "register",

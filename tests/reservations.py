@@ -2,14 +2,10 @@
 
 import html
 import json
-import re
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
-from urllib.parse import parse_qs, urlencode, urlsplit
 import os
+import re
 import socket
 import sqlite3
-from http.cookiejar import CookieJar
 import subprocess
 import tempfile
 import time
@@ -17,9 +13,13 @@ import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener, HTTPCookieProcessor
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 
 class Browser:
@@ -61,14 +61,14 @@ class Reservations(unittest.TestCase):
         self.browser = Browser(self.addr)
         self.db = self.tmp.name + "/lab.sqlite3"
         self.day = str(date.today() + timedelta(days=7))
-        self.payload = dict(
-            instrument=1,
-            day=self.day,
-            start=540,
-            finish=600,
-            researcher="山田",
-            purpose="試料観察",
-        )
+        self.payload = {
+            "instrument": 2,
+            "day": self.day,
+            "start": 540,
+            "finish": 600,
+            "researcher": "山田",
+            "purpose": "試料観察",
+        }
         self.env = dict(
             os.environ,
             LAB_ADDR=self.addr,
@@ -132,11 +132,11 @@ class Reservations(unittest.TestCase):
             other.call(
                 "POST",
                 "/api/register",
-                dict(
-                    name="別ユーザー",
-                    email="other@example.org",
-                    password="example password",
-                ),
+                {
+                    "name": "別ユーザー",
+                    "email": "other@example.org",
+                    "password": "example password",
+                },
             )[0],
             201,
         )
@@ -156,16 +156,188 @@ class Reservations(unittest.TestCase):
         self.assertEqual(self.call("DELETE", booking)[0], 200)
         self.assertEqual(self.call("POST", path, self.payload)[0], 201)
 
+    def member(self, name):
+        browser = self.another()
+        self.assertEqual(
+            browser.call(
+                "POST",
+                "/api/register",
+                {
+                    "email": name + "@example.org",
+                    "password": "another test password",
+                    "name": name,
+                },
+            )[0],
+            201,
+        )
+        return browser
+
+    def operations(self, browser):
+        status, board = browser.call("GET", "/api/state/" + self.day)
+        self.assertEqual(status, 200, board)
+        return board["ops"]
+
+    def test_fifo_offers_expiry_notifications_and_claim(self):
+        first = self.member("first")
+        second = self.member("second")
+        path = "/api/waitlist"
+        booking = self.call("POST", "/api/bookings", self.payload)[1]["id"]
+        join = {"booking": booking, "purpose": "順番待ち"}
+        self.assertEqual(self.call("POST", path, join)[0], 409)
+        a = first.call("POST", path, join)[1]["id"]
+        self.assertEqual(first.call("POST", path, join)[0], 409)
+        b = second.call("POST", path, join)[1]["id"]
+        self.assertEqual(self.operations(second)["waits"][0]["position"], 2)
+        self.assertEqual(self.call("DELETE", "/api/bookings/" + str(booking))[0], 200)
+        self.assertEqual(self.operations(first)["waits"][0]["status"], "offered")
+        self.assertEqual(self.call("POST", "/api/bookings", self.payload)[0], 409)
+        self.assertEqual(second.call("POST", f"{path}/{a}/accept")[0], 409)
+        # Advance the offered deadline to exercise expiry without a 15-minute wait.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE waitlist SET deadline=unixepoch()-1 WHERE id=?", (a,))
+        for _ in range(80):
+            ops = self.operations(second)
+            if ops["notices"] and ops["waits"][0]["status"] == "offered":
+                break
+            time.sleep(0.1)
+        self.assertEqual(ops["waits"][0]["status"], "offered")
+        self.assertEqual(len(ops["notices"]), 1)
+        self.assertFalse(self.operations(self.browser)["notices"])
+        self.assertEqual(first.call("POST", f"{path}/{a}/accept")[0], 409)
+        with ThreadPoolExecutor(2) as pool:
+            claims = list(
+                pool.map(lambda _: second.call("POST", f"{path}/{b}/accept"), range(2))
+            )
+        self.assertEqual(sorted(s for s, _ in claims), [200, 409])
+        self.assertEqual(self.operations(second)["waits"][0]["status"], "booked")
+        self.assertEqual(self.operations(first)["waits"][0]["status"], "expired")
+
+        # Moving a reservation can free its old slot. Declining hands it to the next person.
+        slot = dict(self.payload, start=720, finish=780)
+        booking = self.call("POST", "/api/bookings", slot)[1]["id"]
+        join["booking"] = booking
+        first_id = first.call("POST", path, join)[1]["id"]
+        second_id = second.call("POST", path, join)[1]["id"]
+        self.assertEqual(
+            self.call(
+                "PUT", f"/api/bookings/{booking}", dict(slot, start=780, finish=840)
+            )[0],
+            200,
+        )
+        self.assertEqual(self.operations(first)["waits"][0]["status"], "offered")
+        self.assertEqual(second.call("DELETE", f"{path}/{first_id}")[0], 409)
+        self.assertEqual(first.call("DELETE", f"{path}/{first_id}")[0], 200)
+        self.assertEqual(self.operations(second)["waits"][0]["status"], "offered")
+        self.assertEqual(second.call("POST", f"{path}/{second_id}/accept")[0], 200)
+
+    def test_access_workflow_after_restart_and_manager_scope(self):
+        reviewer = self.member("reviewer")
+        applicant = self.member("applicant")
+        guest = self.member("spectator")
+        scope = "/api/instruments/1/manager"
+        payload = dict(self.payload, instrument=1)
+        self.assertEqual(applicant.call("POST", "/api/bookings", payload)[0], 403)
+        self.assertEqual(
+            reviewer.call("PUT", scope, {"email": "reviewer@example.org"})[0], 403
+        )
+        subprocess.run(
+            ["target/debug/labdeck", "promote", self.login_data["email"]],
+            env=self.env,
+            check=True,
+        )
+        self.assertEqual(
+            self.call("PUT", scope, {"email": "reviewer@example.org"})[0], 200
+        )
+        form = {
+            "instrument": 1,
+            "kind": "exception",
+            "day": self.day,
+            "reason": "担当者立会い",
+        }
+        status, response = applicant.call("POST", "/api/access", form)
+        self.assertEqual(status, 200, response)
+        rid = response["id"]
+        self.assertEqual(applicant.call("POST", "/api/access", form)[0], 409)
+        self.assertFalse(self.operations(guest)["requests"])
+        self.stop()
+        self.start()
+        endpoint = f"/api/access/{rid}/decision"
+        self.assertEqual(guest.call("POST", endpoint, {"approved": True})[0], 403)
+        self.assertEqual(self.operations(reviewer)["requests"][0]["can_review"], 1)
+        self.assertEqual(reviewer.call("POST", endpoint, {"approved": True})[0], 200)
+        self.assertEqual(
+            self.operations(applicant)["requests"][0]["status"], "approved"
+        )
+        self.assertEqual(reviewer.call("POST", endpoint, {"approved": False})[0], 409)
+        self.assertEqual(applicant.call("POST", "/api/bookings", payload)[0], 201)
+        tomorrow = str(date.fromisoformat(self.day) + timedelta(days=1))
+        self.assertEqual(
+            applicant.call("POST", "/api/bookings", dict(payload, day=tomorrow))[0], 403
+        )
+        form.update(kind="training", day="")
+        rid = reviewer.call("POST", "/api/access", form)[1]["id"]
+        endpoint = f"/api/access/{rid}/decision"
+        self.assertEqual(reviewer.call("POST", endpoint, {"approved": True})[0], 403)
+        self.assertEqual(self.call("POST", endpoint, {"approved": False})[0], 200)
+        self.assertEqual(self.operations(reviewer)["requests"][0]["status"], "denied")
+        rid = applicant.call("POST", "/api/access", form)[1]["id"]
+        self.assertEqual(
+            reviewer.call("POST", f"/api/access/{rid}/decision", {"approved": True})[0],
+            200,
+        )
+        self.assertEqual(
+            applicant.call("POST", "/api/bookings", dict(payload, day=tomorrow))[0], 201
+        )
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM workflow_runs WHERE status='completed'"
+                ).fetchone()[0],
+                3,
+            )
+
+    def test_reports_calendar_boundaries_web_and_console(self):
+        import csv
+        import io
+
+        month = "2093-02"
+        day = month + "-28"
+        for d in (day, "2093-01-31", "2093-03-01"):
+            self.assertEqual(
+                self.call("POST", "/api/bookings", dict(self.payload, day=d))[0], 201
+            )
+        path = "/api/reports/" + month
+        self.assertEqual(self.another().call("GET", path)[0], 401)
+        self.assertEqual(self.call("GET", "/api/reports/2093-13")[0], 422)
+        rows = self.call("GET", path)[1]["rows"]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(sum(row["count"] for row in rows), 1)
+        self.assertEqual(
+            [(r["count"], r["minutes"]) for r in rows if r["code"] == "CEN-02"],
+            [(1, 60)],
+        )
+        csv_bytes = self.call("GET", path + "/csv")[1]
+        self.assertEqual(
+            len(list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))), 7
+        )
+        out = subprocess.check_output(
+            ["target/debug/labdeck", "lab:report", month], env=self.env, text=True
+        )
+        self.assertEqual(Path(out.strip()).read_bytes(), csv_bytes)
+        self.assertGreaterEqual(
+            len(list(Path(self.db).with_suffix(".reports").glob("*.csv"))), 2
+        )
+
     def test_validation(self):
         for changes, expected in [
-            (dict(instrument=6), 409),
-            (dict(instrument=900), 404),
-            (dict(day="2000-01-01"), 422),
-            (dict(day="2099-02-30"), 422),
-            (dict(start=450), 422),
-            (dict(finish=540), 422),
-            (dict(finish=601), 422),
-            (dict(purpose="a" * 161), 422),
+            ({"instrument": 6}, 409),
+            ({"instrument": 900}, 404),
+            ({"day": "2000-01-01"}, 422),
+            ({"day": "2099-02-30"}, 422),
+            ({"start": 450}, 422),
+            ({"finish": 540}, 422),
+            ({"finish": 601}, 422),
+            ({"purpose": "a" * 161}, 422),
         ]:
             with self.subTest(changes=changes):
                 status, _ = self.call(
@@ -177,7 +349,7 @@ class Reservations(unittest.TestCase):
         )
 
     def test_sessions_policy_and_roles(self):
-        path = "/api/instruments/1/maintenance"
+        path = "/api/instruments/2/maintenance"
         guest = self.another()
         self.assertEqual(guest.call("GET", "/api/state/" + self.day)[0], 401)
         self.assertEqual(
@@ -214,9 +386,10 @@ class Reservations(unittest.TestCase):
                 )[0],
                 409 if servicing else 201,
             )
-        change = dict(
-            current_password="invalid password", password="updated passphrase"
-        )
+        change = {
+            "current_password": "invalid password",
+            "password": "updated passphrase",
+        }
         self.assertEqual(self.call("PUT", "/api/password", change)[0], 422)
         change["current_password"] = self.login_data["password"]
         self.assertEqual(self.call("PUT", "/api/password", change)[0], 200)
@@ -231,6 +404,32 @@ class Reservations(unittest.TestCase):
             200,
         )
 
+    def test_migrations_adopt_existing_database(self):
+        self.stop()
+        self.db = self.tmp.name + "/legacy.sqlite3"
+        self.env["LAB_DB"] = self.db
+        with sqlite3.connect(self.db) as legacy:
+            legacy.executescript(Path("database/schema.sql").read_text())
+            legacy.executescript(Path("database/instruments.sql").read_text())
+            legacy.execute(
+                "INSERT INTO bookings(instrument,day,start,finish,researcher,purpose,owner) VALUES(2,?,540,600,'利用者','継続予約','sample')",
+                (self.day,),
+            )
+        self.start()
+        browser = self.member("newmember")
+        status, state = browser.call("GET", "/api/state/" + self.day)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["purpose"] for r in state["bookings"]], ["継続予約"])
+        self.assertFalse(state["bookings"][0]["mine"])
+        self.assertEqual(len(state["instruments"]), 6)
+        with sqlite3.connect(self.db) as upgraded:
+            self.assertTrue(
+                upgraded.execute("SELECT count(*) FROM migrations").fetchone()[0]
+            )
+            self.assertEqual(
+                upgraded.execute("PRAGMA foreign_key_check").fetchall(), []
+            )
+
     def test_legacy_owner_claim(self):
         key = str(uuid.uuid4())
         with sqlite3.connect(self.db) as db:
@@ -239,13 +438,13 @@ class Reservations(unittest.TestCase):
                 (1, self.day, 600, 630, "旧利用者", "旧予約", key),
             )
         path = "/api/bookings/claim"
-        self.assertEqual(self.call("POST", path, dict(key="sample"))[0], 422)
+        self.assertEqual(self.call("POST", path, {"key": "sample"})[0], 422)
         self.assertEqual(
-            self.call("POST", path, dict(key=str(uuid.uuid4())))[1]["count"], 0
+            self.call("POST", path, {"key": str(uuid.uuid4())})[1]["count"], 0
         )
         for expected in [1, 0]:
             self.assertEqual(
-                self.call("POST", path, dict(key=key))[1]["count"], expected
+                self.call("POST", path, {"key": key})[1]["count"], expected
             )
         owned = [
             b
@@ -275,18 +474,18 @@ class Reservations(unittest.TestCase):
             200,
         )
         reset = self.mail_link("reset-password")
-        form = dict(
-            email=self.login_data["email"],
-            token=reset.path.split("/")[-1],
-            password="changed by reset",
-        )
+        form = {
+            "email": self.login_data["email"],
+            "token": reset.path.split("/")[-1],
+            "password": "changed by reset",
+        }
         self.assertEqual(self.call("POST", "/api/reset-password", form)[0], 200)
         self.assertEqual(self.call("POST", "/api/reset-password", form)[0], 422)
         self.assertEqual(
             self.call(
                 "POST",
                 "/api/login",
-                dict(email=form["email"], password=form["password"]),
+                {"email": form["email"], "password": form["password"]},
             )[0],
             200,
         )

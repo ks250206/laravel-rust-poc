@@ -1,5 +1,9 @@
 mod accounts;
+mod background;
 mod identity;
+mod models;
+mod operations;
+mod reports;
 mod store;
 use accounts::{User, Users};
 use laravel::auth::{Authenticate, Authenticated};
@@ -45,8 +49,14 @@ async fn database(
         .with_status(status)
         .with_header("cache-control", "no-store")
 }
-async fn state(Params(day): Params<String>, user: Authenticated<User>) -> Response {
-    database(move || store::state(day, user.id), 200).await
+async fn state(
+    Params(day): Params<String>,
+    user: Authenticated<User>,
+) -> laravel::Result<Response> {
+    let mut board = models::board(day.clone(), &user).await?;
+    board["ops"] = operations::snapshot(&user, &day).await?;
+    board["reverb"] = background::transport();
+    Ok(Response::new(Json(board)).with_header("cache-control", "no-store"))
 }
 async fn reserve(
     Authenticated(user): Authenticated<User>,
@@ -66,24 +76,68 @@ async fn cancel(Params(id): Params<i64>, user: Authenticated<User>) -> laravel::
     accounts::authorize_booking(&user, id).await?;
     Ok(database(move || store::cancel(id, user.id), 200).await)
 }
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let key = store::init()?;
+fn main() -> anyhow::Result<std::process::ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
-        anyhow::ensure!(
-            args.len() == 2 && args[0] == "promote",
-            "Usage: labdeck promote EMAIL"
-        );
+    let key = store::key()?;
+    // Keep first-start migrations and demo seeding serialized across web/worker processes.
+    if args.is_empty()
+        || args.first().is_some_and(|a| {
+            matches!(
+                a.as_str(),
+                "serve" | "promote" | "lab:report" | "schedule:work" | "schedule:run"
+            )
+        })
+    {
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store::path().with_extension("startup.lock"))?;
+        lock.lock()?;
+        let migrated = std::process::Command::new(std::env::current_exe()?)
+            .args(["migrate", "--force", "--quiet"])
+            .status()?;
+        anyhow::ensure!(migrated.success(), "SQLite migration failed");
+        store::seed()?;
+    }
+    if args.first().map(String::as_str) == Some("promote") {
+        anyhow::ensure!(args.len() == 2, "Usage: labdeck promote EMAIL");
         let changed = store::open()?.execute(
             "UPDATE users SET role='admin' WHERE email=?",
             [args[1].trim()],
         )?;
-        anyhow::ensure!(changed == 1, "そのメールアドレスの利用者が見つかりません。");
-        println!("管理者権限を付与しました。");
-        return Ok(());
+        anyhow::ensure!(changed == 1, "利用者が見つかりません。");
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let app = Application::configure()
+        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_commands(|c, _| {
+            c.add::<reports::monthly_report>();
+        })
+        .with_events(|e, _| {
+            background::listeners(e);
+        })
+        .with_ticks(|ticks, _| {
+            use laravel::time::ToSpan;
+            ticks
+                .every(2.seconds(), background::sweep)
+                .name("lab.operations")
+                .immediately();
+            ticks
+                .every(1.hour(), reports::archive_previous)
+                .name("lab.monthly-report")
+                .immediately();
+        })
+        .with_schedule(|schedule, _| {
+            schedule
+                .call(background::sweep)
+                .every_minute()
+                .name("lab.operations");
+            schedule
+                .call(reports::archive_previous)
+                .monthly_on(1, "00:05")
+                .name("lab.monthly-report");
+        })
         .with_services(|app| {
             app.instance(Users);
         })
@@ -91,6 +145,17 @@ async fn main() -> anyhow::Result<()> {
             auth.session::<Users>().discover(env!("CARGO_CRATE_NAME"));
         })
         .with_config(move |config, _| {
+            use laravel::config::database::ConnectionConfig;
+            let path = std::fs::canonicalize(store::path()).expect("opened SQLite database");
+            let options = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .foreign_keys(true)
+                .busy_timeout(std::time::Duration::from_secs(5));
+            config.database.default = "lab".into();
+            config
+                .database
+                .add_connection("lab", ConnectionConfig::sqlite(options));
+            config.queue.default = "sync".into();
             config.app.key.get_or_insert(key);
             config
                 .mail
@@ -116,6 +181,10 @@ async fn main() -> anyhow::Result<()> {
                 r.get("/style.css", || async {
                     Response::new(include_str!("../public/style.css"))
                         .with_header("content-type", "text/css; charset=utf-8")
+                });
+                r.get("/operations.js", || async {
+                    Response::new(include_str!("../public/operations.js"))
+                        .with_header("content-type", "text/javascript; charset=utf-8")
                 });
                 r.get("/account.js", || async {
                     Response::new(include_str!("../public/account.js"))
@@ -154,6 +223,15 @@ async fn main() -> anyhow::Result<()> {
                     r.post("/api/bookings/claim", accounts::claim);
                     r.put("/api/instruments/{id}/maintenance", accounts::maintenance);
                     r.get("/api/state/{day}", state);
+                    r.get("/api/reports/{month}", reports::report);
+                    r.get("/api/reports/{month}/csv", reports::download);
+                    r.get("/api/live", background::live);
+                    r.post("/api/waitlist", operations::join);
+                    r.delete("/api/waitlist/{id}", operations::withdraw);
+                    r.post("/api/waitlist/{id}/accept", operations::accept);
+                    r.post("/api/access", operations::apply);
+                    r.post("/api/access/{id}/decision", operations::decide);
+                    r.put("/api/instruments/{id}/manager", operations::manager);
                     r.post("/api/bookings", reserve);
                     r.put("/api/bookings/{id}", update);
                     r.delete("/api/bookings/{id}", cancel);
@@ -161,8 +239,15 @@ async fn main() -> anyhow::Result<()> {
             });
         })
         .create();
+    if !args.is_empty() {
+        return Ok(app.run());
+    }
     let _logger = app.init_logging()?;
-    app.serve(std::env::var("LAB_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into()))
-        .await?;
-    Ok(())
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(
+            app.serve(std::env::var("LAB_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into())),
+        )?;
+    Ok(std::process::ExitCode::SUCCESS)
 }

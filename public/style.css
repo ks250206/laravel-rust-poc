@@ -1062,3 +1062,16 @@ dialog::backdrop {
     display: none;
   }
 }
+
+.field[hidden] {
+  display: none;
+}
+.access-block {
+  margin: 15px 0;
+}
+.sidebar nav a {
+  flex-shrink: 0;
+}
+.panel .bookrow small {
+  color: var(--muted);
+}

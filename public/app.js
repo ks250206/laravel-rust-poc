@@ -39,6 +39,9 @@ const pages = {
   devices: "装置カタログ",
   mine: "自分の予約",
   account: "アカウント",
+  waitlist: "キャンセル待ち",
+  access: "利用申請・承認",
+  reports: "月次レポート",
 };
 const typeIcons = ["scope", "spin", "analysis", "pulse", "chip", "scope"];
 const esc = (val) =>
@@ -221,6 +224,17 @@ function timeline() {
           );
         })
         .join("");
+      const holds = state.ops.holds
+        .filter((h) => h.instrument === d.id)
+        .map(
+          (h) =>
+            '<span class="slot violet" style="left:' +
+            (h.start - 480) / 7.2 +
+            "%;width:calc(" +
+            (h.finish - h.start) / 7.2 +
+            '% - 2px)">優先予約枠</span>',
+        )
+        .join("");
       const marker =
         day === state.today && state.minute >= 480 && state.minute < 1200
           ? '<i class="nowline" style="left:' +
@@ -245,6 +259,7 @@ function timeline() {
             d.id +
             '">' +
             slots +
+            holds +
             marker +
             "</div>") +
         "</div>"
@@ -340,6 +355,9 @@ function render() {
     if (a.dataset.page === current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
+  if (current === "access") return accessScreen();
+  if (current === "waitlist") return waitScreen();
+  if (current === "reports") return reportScreen();
   if (current === "account") return accountScreen();
   if (current === "dashboard") {
     main.innerHTML =
@@ -415,6 +433,7 @@ async function load() {
       " · " +
       (identity.user.role === "admin" ? "管理者" : "メンバー");
     state = fresh;
+    startLive();
     render();
   } catch (err) {
     if (current === version)
@@ -443,6 +462,7 @@ function deviceDetail(d) {
       "</dd><dt>装置情報</dt><dd>" +
       d.description +
       "</dd></dl>" +
+      deviceAccess(d) +
       (identity.user.role === "admin"
         ? '<p>点検中は新規予約を停止します。登録済みの予約は保持されます。</p><button class="secondary" data-maintain="' +
           d.id +
@@ -477,6 +497,7 @@ function bookingDetail(b) {
       "</dd><dt>利用目的</dt><dd>" +
       esc(b.purpose) +
       "</dd></dl>" +
+      waitButton(b) +
       (canCancel
         ? '<div class="actions"><button class="secondary danger" data-confirm="' +
           b.id +
@@ -488,7 +509,10 @@ function bookingDetail(b) {
 }
 let formGeneration = 0;
 function form(deviceId, start, editing) {
-  const first = state.instruments.find((d) => !d.servicing);
+  const first =
+    state.instruments.find(
+      (d) => !d.servicing && canBook(d, editing?.day || day),
+    ) || state.instruments.find((d) => !d.servicing);
   if (!first) return toast("すべての装置が点検中です。");
   const initialDay =
     editing?.day ||
@@ -552,12 +576,27 @@ function form(deviceId, start, editing) {
     try {
       const data = await api("/api/state/" + fields.day.value);
       if (sequence !== formGeneration || !f.isConnected) return;
-      const taken = data.bookings.filter(
-        (b) =>
-          b.id !== editing?.id &&
-          b.day === fields.day.value &&
-          b.instrument === Number(fields.instrument.value),
-      );
+      if (
+        !canBook(
+          instrument(Number(fields.instrument.value)),
+          fields.day.value,
+          data,
+        )
+      ) {
+        f.querySelector(".error").innerHTML =
+          '講習修了または利用日の例外承認が必要です。 <button type="button" class="plain" data-apply="' +
+          Number(fields.instrument.value) +
+          '">申請する</button>';
+        return;
+      }
+      const taken = data.bookings
+        .concat(data.ops.holds)
+        .filter(
+          (b) =>
+            (!editing || b.id !== editing.id) &&
+            b.day === fields.day.value &&
+            b.instrument === Number(fields.instrument.value),
+        );
       for (let n = 480; n < 1200; n += 30) {
         if (fields.day.value === data.today && n < data.minute) continue;
         if (!taken.some((b) => b.start < n + 30 && b.finish > n))
@@ -718,3 +757,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !modal.open && !main.querySelector("form")) load();
 });
 load();
+
+modal.addEventListener("close", () => {
+  if (dirty) liveChanged();
+});

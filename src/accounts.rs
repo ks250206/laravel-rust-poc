@@ -18,7 +18,7 @@ pub struct User {
     pub email: String,
     #[auth(email_verified_at)]
     verified: bool,
-    role: String,
+    pub role: String,
     password: Option<PasswordHash>,
     remember_token: Option<RememberToken>,
 }

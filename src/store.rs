@@ -1,10 +1,11 @@
 use chrono::{FixedOffset, NaiveDate, Timelike, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 
 pub type Result<T> = std::result::Result<T, Failure>;
+#[derive(Debug)]
 pub struct Failure(pub u16, pub &'static str);
 impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
@@ -35,31 +36,16 @@ pub fn open() -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
-pub fn init() -> anyhow::Result<String> {
+pub fn key() -> anyhow::Result<String> {
     if let Some(parent) = path().parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let mut conn = open()?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(include_str!("../database/schema.sql"))?;
-    if !tx.query_one(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bookings') WHERE name='user_id')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        tx.execute_batch(
-            "ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id);
-                          CREATE INDEX bookings_user ON bookings(user_id,day);",
-        )?;
-        tx.execute(
-            "UPDATE instruments SET description=? WHERE code='SEM-06' AND description=?",
-            params![
-                "電子光学系を使って試料表面を高倍率で観察する装置です。",
-                "電子光学系を点検中です。点検完了まで予約受付を停止しています。"
-            ],
-        )?;
-    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_settings (name TEXT PRIMARY KEY,value TEXT NOT NULL)",
+    )?;
     use laravel::crypt::{Cipher, Encrypter};
     tx.execute(
         "INSERT OR IGNORE INTO app_settings(name,value) VALUES('app_key',?)",
@@ -70,6 +56,12 @@ pub fn init() -> anyhow::Result<String> {
         [],
         |r| r.get(0),
     )?;
+    tx.commit()?;
+    Ok(key)
+}
+pub fn seed() -> anyhow::Result<()> {
+    let mut conn = open()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if tx.query_one("SELECT count(*) FROM instruments", [], |r| {
         r.get::<_, i64>(0)
     })? == 0
@@ -92,9 +84,9 @@ pub fn init() -> anyhow::Result<String> {
         }
     }
     tx.commit()?;
-    Ok(key)
+    Ok(())
 }
-fn date(day: &str) -> Result<NaiveDate> {
+pub fn date(day: &str) -> Result<NaiveDate> {
     NaiveDate::parse_from_str(day, "%Y-%m-%d")
         .ok()
         .filter(|d| d.to_string() == day)
@@ -136,12 +128,27 @@ pub fn save(id: Option<i64>, b: Booking, user: crate::accounts::User) -> Result<
     }
     let mut conn = open()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !tx.query_one(
-        "SELECT EXISTS(SELECT 1 FROM instruments WHERE id=?)",
-        [b.instrument],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(Failure(404, "装置が見つかりません。"));
+    match tx
+        .query_row(
+            "SELECT servicing FROM instruments WHERE id=?",
+            [b.instrument],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+    {
+        None => return Err(Failure(404, "装置が見つかりません。")),
+        Some(true) => return Err(Failure(409, "メンテナンス中の装置です。")),
+        Some(false) => {}
+    }
+    if !crate::operations::permitted(&tx, user.id, b.instrument, &b.day)? {
+        return Err(Failure(
+            403,
+            "この装置は講習修了または利用日の例外承認が必要です。",
+        ));
+    }
+    crate::operations::reconcile(&tx)?;
+    if tx.query_one("SELECT EXISTS(SELECT 1 FROM waitlist WHERE status='offered' AND instrument=? AND day=? AND start<? AND finish>?)",params![b.instrument,b.day,b.finish,b.start],|r|r.get::<_,bool>(0))?{
+        return Err(Failure(409,"この枠はキャンセル待ちの方に案内中です。"));
     }
     if let Some(id) = id {
         remove_editable(&tx, id, user.id)?;
@@ -149,11 +156,16 @@ pub fn save(id: Option<i64>, b: Booking, user: crate::accounts::User) -> Result<
     tx.execute("INSERT INTO bookings(id,instrument,day,start,finish,researcher,purpose,user_id,owner) VALUES(?,?,?,?,?,?,?,?,'')",
         params![id,b.instrument,b.day,b.start,b.finish,name,purpose,user.id])?;
     let saved_id = tx.last_insert_rowid();
+    crate::operations::reconcile(&tx)?;
     tx.commit()?;
     Ok(json!({"id":saved_id}))
 }
 pub fn cancel(id: i64, owner: i64) -> Result<Value> {
-    remove_editable(&open()?, id, owner)?;
+    let mut conn = open()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    remove_editable(&tx, id, owner)?;
+    crate::operations::reconcile(&tx)?;
+    tx.commit()?;
     Ok(json!({"ok":true}))
 }
 fn remove_editable(conn: &Connection, id: i64, owner: i64) -> Result<()> {
@@ -172,24 +184,4 @@ fn remove_editable(conn: &Connection, id: i64, owner: i64) -> Result<()> {
         return Err(Failure(409, "この予約は変更・取消できません。"));
     }
     Ok(())
-}
-pub fn state(day: String, owner: i64) -> Result<Value> {
-    date(&day)?;
-    let mut conn = open()?;
-    let tx = conn.transaction()?;
-    let instruments=tx.prepare("SELECT * FROM instruments ORDER BY id")?.query_map([],|r|Ok(json!({
-        "id":r.get::<_,i64>(0)?,"code":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
-        "category":r.get::<_,String>(3)?,"room":r.get::<_,String>(4)?,"servicing":r.get::<_,bool>(5)?,"description":r.get::<_,String>(6)?
-    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let current = now();
-    let today = current.date_naive().to_string();
-    let bookings=tx.prepare("SELECT id,instrument,day,start,finish,researcher,purpose,COALESCE(user_id=?,0) FROM bookings WHERE day=? OR day=? OR user_id=? ORDER BY day,start,id")?
-        .query_map(params![owner,day,today,owner],|r|Ok(json!({
-            "id":r.get::<_,i64>(0)?,"instrument":r.get::<_,i64>(1)?,"day":r.get::<_,String>(2)?,
-            "start":r.get::<_,i32>(3)?,"finish":r.get::<_,i32>(4)?,"researcher":r.get::<_,String>(5)?,
-            "purpose":r.get::<_,String>(6)?,"mine":r.get::<_,bool>(7)?
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(
-        json!({"instruments":instruments,"bookings":bookings,"today":today,"minute":current.hour()*60+current.minute()}),
-    )
 }

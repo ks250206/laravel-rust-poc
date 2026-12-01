@@ -1,6 +1,6 @@
 # LabDeck — 研究室装置予約
 
-研究室の共用装置を日別タイムラインから予約する日本語の Web アプリです。HTTP ルーティングとサーバーには `laravel-rust 0.1.1`、永続化には `rusqlite` と同梱の SQLite を使っています。
+研究室の共用装置を日別タイムラインから予約する日本語の Web アプリです。`laravel-rust 0.1.1` の認証、ORM、Workflow、通知、スケジューラを使い、予約・承認・通知履歴を1つの SQLite ファイルに保存します。
 
 ![予約ダッシュボード](docs/dashboard.webp)
 
@@ -45,6 +45,57 @@ cargo run --locked
 | CSRF 対策・ログイン試行制限 | `web` ミドルウェアグループ、セッションの CSRF トークン、`Throttle` | [main.rs](src/main.rs) |
 | 確認メール、パスワードを忘れた場合の再設定 | `MustVerifyEmail`、署名付きリンク、`Passwords`、MiniJinja のメールテンプレート、同期キュー | [identity.rs](src/identity.rs) |
 | Google・GitHub・Microsoft でログイン | `auth::social` のリダイレクトとコールバック、外部 ID とユーザーの対応表 | [identity.rs](src/identity.rs) |
+| キャンセル待ちの繰り上げとアプリ内通知 | Events → 同期 Queue ジョブ → Notifications のカスタムチャネル | [operations.rs](src/operations.rs)、[background.rs](src/background.rs) |
+| 講習修了の認定・例外申請・審査 | 装置責任者の Policy、SQLite に保存する Workflow の `step`・`wait_for`・`resume` | [operations.rs](src/operations.rs)、[background.rs](src/background.rs) |
+| 別の利用者の予約を画面に反映 | HTTP EventStream（SSE）、または Broadcasting と Reverb | [background.rs](src/background.rs)、[operations.js](public/operations.js) |
+| 装置別の月次集計・CSV・定期出力 | Query Builder の集計、カスタム Console コマンド、Ticks、Scheduler | [reports.rs](src/reports.rs)、[main.rs](src/main.rs) |
+| 予約・装置・利用者の関連とスキーマ更新 | `#[model]`、`HasMany`、`BelongsTo`、関連の一括読み込み、SQLite マイグレーション | [models.rs](src/models.rs)、[migrations](database/migrations) |
+
+### 2人でキャンセル待ちを試す
+
+1. メンバーAが「高速冷却遠心機」に将来の予約を作ります。別のブラウザでメンバーBとしてログインし、同じ日のタイムラインでAの予約を選び、「キャンセル待ちに登録」から目的を入力します。
+2. Bが「キャンセル待ち」を開いたまま、Aが「自分の予約」から取り消します。Bの画面に優先枠と通知が届きます。「予約を確定」を押すとBの予約になります。
+3. 優先枠の有効期間は15分間で、利用開始時刻が先に来ればそこで終了します。同じ時間帯を希望している次の利用者には、辞退・期限切れの後に登録順で案内します。点検中の装置は新規の案内と確定を停止します。
+
+予約の変更・取消、順番の繰り上げ、優先枠の確保には SQLite の書き込みトランザクションを使います。案内通知は同じトランザクションの中で送信待ちテーブルに記録し、Laravel のジョブが利用者の受信箱に届けます。
+
+### 顕微鏡の利用申請を試す
+
+「利用申請・承認」で装置と申請の種類を選びます。**講習修了の認定**は承認された装置の各利用日、**例外利用**は指定した1日が対象です。管理者は装置詳細の「装置責任者を設定」から、登録済みの利用者にその装置の審査を任せられます。担当者または管理者が承認・却下すると、申請者の画面と通知に結果が反映されます。自分の申請は別の審査者が担当します。
+
+審査待ちの Workflow は SQLite に保存します。申請後にサーバーを再起動しても、同じ申請を審査して予約に進めます。
+
+### 月次レポートと CLI
+
+「月次レポート」で対象月を選ぶと、予約が0件の装置を含む全台の予約件数・予約時間を確認でき、CSV をダウンロードできます。集計には予約の開始・終了時刻を使います。CLI は同じ集計を UTF-8 BOM 付き CSV に保存します。
+
+```sh
+cargo run --locked -- lab:report 2026-12
+cargo run --locked -- schedule:list
+cargo run --locked -- migrate:status
+cargo run --locked -- workflow:list
+```
+
+既定の保存先は `data/lab.reports/YYYY-MM.csv` です。Web サーバーの起動時と稼働中は毎時、前月分が未作成なら保存します。Laravel Scheduler にも毎月1日 09:05 JST の出力処理を登録しており、`schedule:work` から実行できます。旧版の DB は初回起動時にマイグレーションされます。
+
+### Reverb の WebSocket 配信を試す
+
+通常の起動では SSE で更新が届きます。Reverb を試す場合は、次の環境を設定したシェルで両方のプロセスを起動します。配信する内容は変更番号で、画面のデータは各利用者のログインセッションで再取得します。
+
+```sh
+export BROADCAST_CONNECTION=reverb
+export REVERB_APP_ID=labdeck REVERB_APP_KEY=labdeck-local
+export REVERB_APP_SECRET="$(openssl rand -hex 32)"
+export REVERB_HOST=127.0.0.1 REVERB_PORT=8080 REVERB_SCHEME=http
+export REVERB_SERVER_HOST=127.0.0.1 REVERB_SERVER_PORT=8080
+export LAB_REVERB_WS_URL=ws://127.0.0.1:8080
+
+cargo build --locked
+target/debug/labdeck reverb:start &
+target/debug/labdeck
+```
+
+別々のブラウザでスケジュールを開き、一方で予約するともう一方に反映されます。WebSocket が切断された場合、画面は SSE で更新を受け取ります。
 
 ### メールを試す
 
@@ -84,6 +135,6 @@ cargo build --locked
 python3 tests/reservations.py
 ```
 
-HTTP 統合テストは一時 DB と専用ポートを使います。予約競合、再起動後の永続化、セッション・CSRF、本人・管理者の権限、旧予約移行、メール確認、再設定リンクと GitHub ログインを検証します。メールは一時ログ、外部ログインはローカルの模擬プロバイダーを使います。
+HTTP 統合テストは一時 DB と専用ポートを使います。予約競合、再起動後の永続化、セッション・CSRF、本人・管理者の権限、旧予約移行、メール確認、再設定リンクと GitHub ログインを検証します。さらに優先枠の競合・期限切れ、再起動後の承認、装置別の権限、月境界の集計と CSV の一致を検証します。メールは一時ログ、外部ログインはローカルの模擬プロバイダーを使います。
 
 顕微鏡の写真は [Unsplash](https://images.unsplash.com/photo-1518152006812-edab29b069ac) の画像を同梱しています。
