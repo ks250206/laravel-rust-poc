@@ -1,13 +1,14 @@
-use crate::store;
+use crate::models::{Instrument, Reservation};
 use laravel::auth::{
     Auth, Authenticatable, Authenticated, Authorizable, RememberToken, UserProvider, policy,
 };
+use laravel::console::command;
+use laravel::db::{self, col, values};
 use laravel::hash::{self, Password, PasswordHash};
 use laravel::http::{Json, Response};
 use laravel::routing::Params;
 use laravel::session::Session;
 use laravel::validation::{Valid, Validate};
-use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -23,87 +24,94 @@ pub struct User {
     remember_token: Option<RememberToken>,
 }
 
-impl User {
-    pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: r.get("id")?,
-            name: r.get("name")?,
-            email: r.get("email")?,
-            role: r.get("role")?,
-            password: r.get::<_, Option<String>>("password")?.map(Into::into),
-            verified: r.get::<_, Option<String>>("verified_at")?.is_some(),
-            remember_token: r
-                .get::<_, Option<String>>("remember_token")?
-                .map(Into::into),
-        })
+/// A `users` row as the auth provider reads it.
+#[derive(db::FromRow)]
+struct Account {
+    id: i64,
+    name: String,
+    email: String,
+    role: String,
+    password: Option<String>,
+    verified_at: Option<String>,
+    remember_token: Option<String>,
+}
+impl From<Account> for User {
+    fn from(a: Account) -> Self {
+        Self {
+            id: a.id,
+            name: a.name,
+            email: a.email,
+            role: a.role,
+            password: a.password.map(Into::into),
+            verified: a.verified_at.is_some(),
+            remember_token: a.remember_token.map(Into::into),
+        }
     }
+}
+impl User {
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.name,"email":self.email,"role":self.role,"verified":self.verified,"has_password":self.password.is_some()})
     }
 }
 
-pub async fn query<T: Send + 'static>(
-    f: impl FnOnce(rusqlite::Connection) -> laravel::Result<T> + Send + 'static,
-) -> laravel::Result<T> {
-    tokio::task::spawn_blocking(move || f(store::open()?)).await?
+fn users() -> db::Builder {
+    db::table("users")
+}
+pub async fn find(id: i64) -> laravel::Result<Option<User>> {
+    Ok(users()
+        .filter(col("id").eq(id))
+        .first::<Account>()
+        .await?
+        .map(User::from))
 }
 
 pub struct Users;
 impl UserProvider for Users {
     type User = User;
     async fn find(&self, id: &i64) -> laravel::Result<Option<User>> {
-        let id = *id;
-        query(move |c| {
-            Ok(
-                c.query_row("SELECT * FROM users WHERE id=?", [id], User::from_row)
-                    .optional()?,
-            )
-        })
-        .await
+        find(*id).await
     }
     async fn find_for_login(&self, email: &str) -> laravel::Result<Option<User>> {
-        let email = email.trim().to_owned();
-        query(move |c| {
-            Ok(
-                c.query_row("SELECT * FROM users WHERE email=?", [email], User::from_row)
-                    .optional()?,
-            )
-        })
-        .await
+        Ok(users()
+            .filter(col("email").eq(email.trim().to_owned()))
+            .first::<Account>()
+            .await?
+            .map(User::from))
     }
     async fn mark_email_as_verified(&self, user: &User) -> laravel::Result<()> {
-        let id = user.id;
-        query(move |c| {
-            c.execute(
-                "UPDATE users SET verified_at=CURRENT_TIMESTAMP WHERE id=?",
-                [id],
-            )?;
-            Ok(())
-        })
-        .await
+        users()
+            .filter(col("id").eq(user.id))
+            .update(values! { verified_at: db::raw!("CURRENT_TIMESTAMP") })
+            .await?;
+        Ok(())
     }
     async fn update_password(&self, user: &User, password: &PasswordHash) -> laravel::Result<()> {
-        let (id, hash) = (user.id, password.as_str().to_owned());
-        query(move |c| {
-            c.execute(
-                "UPDATE users SET password=?,remember_token=NULL WHERE id=?",
-                params![hash, id],
-            )?;
-            Ok(())
-        })
-        .await
+        let hash = password.as_str();
+        db::query!("UPDATE users SET password={hash},remember_token=NULL WHERE id={user.id}")
+            .update()
+            .await?;
+        Ok(())
     }
     async fn update_remember_token(&self, user: &User, token: &str) -> laravel::Result<()> {
-        let (id, token) = (user.id, token.to_owned());
-        query(move |c| {
-            c.execute(
-                "UPDATE users SET remember_token=? WHERE id=?",
-                params![token, id],
-            )?;
-            Ok(())
-        })
-        .await
+        users()
+            .filter(col("id").eq(user.id))
+            .update(values! { remember_token: token.to_owned() })
+            .await?;
+        Ok(())
     }
+}
+
+/// Grant the administrator role to a registered user.
+#[command("promote")]
+pub async fn promote(email: String) -> laravel::Result<()> {
+    let changed = users()
+        .filter(col("email").eq(email.trim().to_owned()))
+        .update(values! { role: "admin" })
+        .await?;
+    if changed != 1 {
+        return Err(laravel::abort_with(404, "利用者が見つかりません。"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Validate)]
@@ -152,24 +160,24 @@ pub async fn register(
     let hash = hash::make(&form.password).await?;
     let name = form.name.trim().to_owned();
     laravel::abort_unless(!name.is_empty(), 422)?;
-    let user = query(move |c| {
-        let inserted = c.execute(
-            "INSERT INTO users(name,email,password) VALUES(?,?,?) ON CONFLICT(email) DO NOTHING",
-            params![name, form.email.trim().to_ascii_lowercase(), hash.as_str()],
-        )?;
-        if inserted == 0 {
-            return Err(laravel::abort_with(
-                409,
-                "このメールアドレスは登録済みです。",
-            ));
-        }
-        Ok(c.query_one(
-            "SELECT * FROM users WHERE id=?",
-            [c.last_insert_rowid()],
-            User::from_row,
-        )?)
-    })
-    .await?;
+    let email = form.email.trim().to_ascii_lowercase();
+    let inserted = users()
+        .insert_or_ignore(values! {
+            name: name,
+            email: email.clone(),
+            password: hash.as_str().to_owned(),
+        })
+        .await?;
+    if inserted == 0 {
+        return Err(laravel::abort_with(
+            409,
+            "このメールアドレスは登録済みです。",
+        ));
+    }
+    let user = Users
+        .find_for_login(&email)
+        .await?
+        .ok_or_else(|| laravel::abort_with(500, "登録を完了できませんでした。"))?;
     auth.login(&user).await?;
     Ok(session_info(Some(&user), &session).with_status(201))
 }
@@ -206,15 +214,12 @@ impl BookingPolicy {
     }
 }
 pub async fn authorize_booking(user: &Authenticated<User>, id: i64) -> laravel::Result<()> {
-    let booking = query(move |c| {
-        c.query_row("SELECT user_id FROM bookings WHERE id=?", [id], |r| {
-            Ok(BookingOwner(r.get(0)?))
-        })
-        .optional()?
-        .ok_or_else(|| laravel::abort_with(404, "予約が見つかりません。"))
-    })
-    .await?;
-    user.authorize(BookingPolicy::manage, &booking).await
+    let booking = Reservation::query()
+        .find(id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "予約が見つかりません。"))?;
+    user.authorize(BookingPolicy::manage, &BookingOwner(booking.user_id))
+        .await
 }
 
 struct LabPolicy;
@@ -234,15 +239,13 @@ pub async fn maintenance(
     Json(form): Json<Maintenance>,
 ) -> laravel::Result<Json<Value>> {
     user.authorize(LabPolicy::maintain, ()).await?;
-    query(move |c| {
-        let n = c.execute(
-            "UPDATE instruments SET servicing=? WHERE id=?",
-            params![form.servicing, id],
-        )?;
-        laravel::abort_unless(n == 1, 404)?;
-        Ok(Json(json!({"ok":true})))
-    })
-    .await
+    let n = Instrument::query()
+        .filter(Instrument::id.eq(id))
+        .update()
+        .servicing(form.servicing)
+        .await?;
+    laravel::abort_unless(n == 1, 404)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 #[derive(Deserialize, Validate)]
@@ -256,12 +259,10 @@ pub async fn claim(
     let key = uuid::Uuid::parse_str(&form.key)
         .map_err(|_| laravel::abort_with(422, "旧予約キーの形式を確認してください。"))?
         .to_string();
-    query(move |c| {
-        let count = c.execute(
-            "UPDATE bookings SET user_id=?, owner='' WHERE user_id IS NULL AND owner=?",
-            params![user.id, key],
-        )?;
-        Ok(Json(json!({"count":count})))
-    })
-    .await
+    let count = db::table("bookings")
+        .filter(col("user_id").is_null())
+        .filter(col("owner").eq(key))
+        .update(values! { user_id: user.id, owner: "" })
+        .await?;
+    Ok(Json(json!({"count":count})))
 }

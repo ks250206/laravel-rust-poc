@@ -1,15 +1,18 @@
 //! Optional identity flows using Laravel's built-in social and mail providers.
-use crate::accounts::{User, query};
+use crate::{
+    accounts::{self, User},
+    store,
+};
 use laravel::auth::{
     Auth, Authenticated, EmailVerification, Passwords,
     social::{self, Provider},
 };
+use laravel::db::sqlx::{self, Connection as _};
 use laravel::hash::Password;
 use laravel::http::{Json, Redirect, Response};
 use laravel::mail::Address;
 use laravel::routing::Params;
 use laravel::validation::{Valid, Validate};
-use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -102,48 +105,57 @@ pub async fn callback(
         .name
         .or(profile.nickname)
         .filter(|name| !name.trim().is_empty());
-    let user =
-        query(move |mut c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let provider = profile.provider.as_str();
-            let linked = tx.query_row(
-            "SELECT users.* FROM users JOIN social_accounts ON users.id=social_accounts.user_id
-             WHERE provider=? AND subject=?",
-            params![provider, profile.id],
-            User::from_row,
-        ).optional()?;
-            if let Some(user) = linked {
-                return Ok(user);
-            }
-            let email = email.ok_or_else(|| {
-                laravel::abort_with(422, "外部サービスで確認済みのメールアドレスが必要です。")
-            })?;
-            let name: String = name
-                .unwrap_or_else(|| email.clone())
-                .chars()
-                .take(40)
-                .collect();
-            let inserted = tx.execute(
-                "INSERT INTO users(name,email,verified_at) VALUES(?,?,CURRENT_TIMESTAMP)
-             ON CONFLICT(email) DO NOTHING",
-                params![name, email],
-            )?;
-            if inserted == 0 {
-                return Err(laravel::abort_with(
-                    409,
-                    "このアドレスには既存のアカウントがあります。元の方法でログインしてください。",
-                ));
-            }
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO social_accounts(provider,subject,user_id) VALUES(?,?,?)",
-                params![provider, profile.id, id],
-            )?;
-            let user = tx.query_one("SELECT * FROM users WHERE id=?", [id], User::from_row)?;
-            tx.commit()?;
-            Ok(user)
-        })
+    let provider = profile.provider.as_str();
+    let id = {
+        let mut conn = store::writer().await?;
+        let mut tx = conn.begin_with(store::IMMEDIATE).await?;
+        let linked: Option<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM social_accounts WHERE provider=? AND subject=?",
+        )
+        .bind(provider)
+        .bind(&profile.id)
+        .fetch_optional(&mut *tx)
         .await?;
+        match linked {
+            Some(id) => id,
+            None => {
+                let email = email.ok_or_else(|| {
+                    laravel::abort_with(422, "外部サービスで確認済みのメールアドレスが必要です。")
+                })?;
+                let name: String = name
+                    .unwrap_or_else(|| email.clone())
+                    .chars()
+                    .take(40)
+                    .collect();
+                let inserted = sqlx::query(
+                    "INSERT INTO users(name,email,verified_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                     ON CONFLICT(email) DO NOTHING",
+                )
+                .bind(name)
+                .bind(email)
+                .execute(&mut *tx)
+                .await?;
+                if inserted.rows_affected() == 0 {
+                    return Err(laravel::abort_with(
+                        409,
+                        "このアドレスには既存のアカウントがあります。元の方法でログインしてください。",
+                    ));
+                }
+                let id = inserted.last_insert_rowid();
+                sqlx::query("INSERT INTO social_accounts(provider,subject,user_id) VALUES(?,?,?)")
+                    .bind(provider)
+                    .bind(&profile.id)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                id
+            }
+        }
+    };
+    let user = accounts::find(id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "利用者が見つかりません。"))?;
     auth.login(&user).await?;
     Ok(Redirect::intended(crate::home, ()))
 }
