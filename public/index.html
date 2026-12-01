@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#101d2d" />
+    <title>LabDeck | 研究室装置予約</title>
+    <link
+      rel="preload"
+      href="/fonts/ui-400.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/account.js" defer></script>
+    <script src="/operations.js" defer></script>
+    <script src="/catalog.js" defer></script>
+    <script src="/availability.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body class="signed-out">
+    <a class="skip-link" href="#main">本文へ移動</a>
+    <aside class="sidebar">
+      <a class="brand" href="#dashboard"
+        ><span class="brandmark" aria-hidden="true">⬡<i></i></span>LabDeck</a
+      >
+      <div class="workspace">研究室装置予約システム</div>
+      <button
+        class="menu-toggle"
+        type="button"
+        aria-expanded="false"
+        aria-controls="workspace-nav"
+      >
+        メニュー
+      </button>
+      <nav id="workspace-nav" aria-label="メインナビゲーション">
+        <div class="navcap" aria-hidden="true"></div>
+        <a href="#dashboard" data-page="dashboard"
+          ><i data-icon="grid"></i>ダッシュボード</a
+        ><a href="#availability" data-page="availability"
+          ><i data-icon="search"></i>空き枠を探す</a
+        >
+        <a href="#schedule" data-page="schedule"
+          ><i data-icon="calendar"></i>予約スケジュール</a
+        ><a href="#devices" data-page="devices"
+          ><i data-icon="box"></i>装置カタログ</a
+        ><a href="#mine" data-page="mine"
+          ><i data-icon="bookmark"></i>自分の予約</a
+        >
+        <a href="#waitlist" data-page="waitlist"
+          ><i data-icon="clock"></i>キャンセル待ち</a
+        >
+        <a href="#access" data-page="access"
+          ><i data-icon="flask"></i>利用申請・承認</a
+        >
+        <a href="#reports" data-page="reports"
+          ><i data-icon="analysis"></i>月次レポート</a
+        >
+      </nav>
+      <div class="sidefoot">
+        <span class="labicon"><i data-icon="flask"></i></span
+        ><span>共有機器室<small>Research Laboratory</small></span>
+      </div>
+    </aside>
+    <div class="shell">
+      <header>
+        <div class="crumb">
+          <i data-icon="layers"></i><span>ワークスペース</span><b>/</b
+          ><strong id="crumb">ダッシュボード</strong>
+        </div>
+        <a class="account-link secondary" href="#account" id="account-link"
+          >アカウント</a
+        >
+        <span class="clock"
+          ><i data-icon="clock"></i><span id="clock"></span> JST</span
+        >
+      </header>
+      <main id="main" tabindex="-1"><p>予約情報を読み込み中…</p></main>
+    </div>
+    <nav class="mobile-bar" aria-label="予約ショートカット">
+      <a href="#dashboard" data-page="dashboard"
+        ><i data-icon="grid"></i>ホーム</a
+      >
+      <a href="#availability" data-page="availability"
+        ><i data-icon="search"></i>空き枠</a
+      >
+      <a href="#mine" data-page="mine"
+        ><i data-icon="bookmark"></i>自分の予約</a
+      >
+    </nav>
+    <dialog id="modal" aria-labelledby="dialog-title">
+      <div class="modalwrap">
+        <button class="close" aria-label="閉じる" type="button">
+          <i data-icon="x"></i>
+        </button>
+        <div id="dialogbody"></div>
+      </div>
+    </dialog>
+    <div id="toast" role="status"></div>
+  </body>
+</html>
