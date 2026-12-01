@@ -49,12 +49,97 @@ class BookingJourney(unittest.TestCase):
             str(duration) + "分"
         )
 
+    def test_discovery_aliases_filters_and_favorites(self):
+        p = self.page
+        p.get_by_role("searchbox", name="装置を検索").fill("液クロ")
+        self.search(0, 90)
+        cards = p.locator(".catalog-item")
+        expect(cards).to_have_count(1)
+        expect(cards).to_contain_text("高速液体クロマトグラフ")
+        field = p.get_by_role("searchbox", name="装置を検索")
+        for query, code in [
+            ("ＨＰＬＣ", "HPL-03"),
+            ("えきくろ", "HPL-03"),
+            ("吸光度", "SPC-04"),
+            ("遠心分離したい", "CEN-02"),
+            ("観察室 B けんびきょう", "SEM-06"),
+        ]:
+            field.fill(query)
+            expect(cards).to_have_count(1)
+            expect(cards).to_contain_text(code)
+        field.fill("観察室の顕微鏡")
+        expect(cards).to_have_count(2)
+        p.get_by_role("combobox", name="設置場所").select_option("観察室 B")
+        expect(cards).to_have_count(1)
+        expect(cards).to_contain_text("点検中")
+        p.get_by_label("予約可能のみ").check()
+        expect(cards).to_have_count(0)
+        p.get_by_role("button", name="絞り込みを解除").click()
+        p.get_by_role("button", name="吸光度測定", exact=True).click()
+        expect(cards).to_have_count(1)
+        save = p.get_by_role("button", name="紫外可視分光光度計のお気に入り")
+        save.click()
+        expect(save).to_have_attribute("aria-pressed", "true")
+        p.get_by_label("お気に入りのみ").check()
+        p.get_by_role("link", name="装置カタログ", exact=True).click()
+        expect(
+            p.get_by_role("heading", name="装置カタログ", exact=True)
+        ).to_be_visible()
+        expect(field).to_have_value("吸光度測定")
+        expect(p.get_by_label("お気に入りのみ")).to_be_checked()
+        p.reload(wait_until="domcontentloaded")
+        expect(save).to_have_attribute("aria-pressed", "true")
+        expect(cards).to_have_count(1)
+        expect(p.locator(".results-heading")).to_contain_text("90分")
+        p.evaluate("document.fonts.ready")
+        self.assertTrue(
+            p.evaluate(
+                """document.fonts.check('700 16px "IBM Plex Sans JP"', '装置')"""
+            )
+        )
+        self.assertTrue(
+            p.evaluate(
+                """performance.getEntriesByType('resource').some(e=>e.name.endsWith('/fonts/ui-700.woff2'))"""
+            )
+        )
+
+    def test_compare_devices_and_book_from_table(self):
+        p = self.page
+        self.search(0, 90)
+        p.get_by_role("checkbox", name="高速冷却遠心機を比較").check()
+        p.get_by_role("checkbox", name="高速液体クロマトグラフを比較").check()
+        p.get_by_role("checkbox", name="光学顕微鏡を比較").check()
+        p.get_by_role("checkbox", name="紫外可視分光光度計を比較").click()
+        expect(
+            p.get_by_role("checkbox", name="紫外可視分光光度計を比較")
+        ).not_to_be_checked()
+        p.set_viewport_size({"width": 360, "height": 800})
+        p.get_by_role("button", name="比較を見る").click()
+        dialog = p.get_by_role("dialog")
+        expect(dialog.get_by_role("table")).to_contain_text("要承認")
+        expect(dialog.get_by_role("table")).to_contain_text("前処理室")
+        self.assertTrue(
+            p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        )
+        dialog.get_by_role("button", name="この枠を予約").first.click()
+        expect(dialog.get_by_label("装置", exact=True)).to_have_value("2")
+        expect(dialog.get_by_label("利用日")).to_have_value(self.app.day)
+        expect(dialog.get_by_label("終了", exact=True)).to_have_value("570")
+        dialog.get_by_label("利用目的").fill("比較から選択")
+        dialog.get_by_role("button", name="予約を確定").click()
+        expect(p.locator(".receipt")).to_contain_text("08:00–09:30")
+
     def test_find_book_change_cancel(self):
         p = self.page
         self.search(2, 90)
         p.get_by_label("高速冷却遠心機の利用枠").select_option("660")
-        p.get_by_role("button", name="この枠を予約").click()
+        p.get_by_role("button", name="高速冷却遠心機", exact=True).click()
         dialog = p.get_by_role("dialog")
+        expect(dialog).to_contain_text("温度制御付き")
+        dialog.get_by_role("button", name="11:00–12:30 を予約").click()
+        expect(dialog.get_by_label("終了", exact=True)).to_have_value("750")
+        dialog.get_by_role("button", name="閉じる").first.click()
+        p.get_by_role("button", name="この枠を予約").click()
         expect(dialog.get_by_label("利用日")).to_have_value(self.app.day)
         expect(dialog.get_by_label("終了", exact=True)).to_have_value("750")
         dialog.get_by_label("利用目的").fill("遠心分離")
@@ -123,6 +208,7 @@ class BookingJourney(unittest.TestCase):
             "POST", "/api/bookings", dict(self.app.payload, start=480, finish=1200)
         )
         self.assertEqual(status, 201)
+        p.locator(".booking-conditions > summary").click()
         p.get_by_label("装置", exact=True).select_option("2")
         p.get_by_role("button", name="条件を更新").click()
         p.get_by_role("button", name="キャンセル待ちの枠を見る").click()

@@ -67,6 +67,7 @@ pub fn seed() -> anyhow::Result<()> {
     })? == 0
     {
         tx.execute_batch(include_str!("../database/instruments.sql"))?;
+        tx.execute_batch(include_str!("../database/catalog.sql"))?;
         for offset in 0..3 {
             let day = (now().date_naive() + chrono::Duration::days(offset)).to_string();
             for (instrument, start, finish, name, purpose) in [

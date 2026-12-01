@@ -16,6 +16,7 @@ function finderDefaults() {
     duration: 60,
     from: 480,
     device: 0,
+    ...filterDefaults,
   };
 }
 
@@ -26,6 +27,7 @@ function finderParams() {
   const stamp = Date.parse(date + "T12:00:00Z");
   const from = Number(p.get("from"));
   return {
+    ...searchParams(p),
     date:
       /^\d{4}-\d{2}-\d{2}$/.test(date) &&
       Number.isFinite(stamp) &&
@@ -46,7 +48,7 @@ function finderParams() {
   };
 }
 function finderLink(filters) {
-  return "#availability?" + new URLSearchParams(filters);
+  return discoveryLink("availability", filters);
 }
 function option(value, label, selected) {
   return (
@@ -63,6 +65,11 @@ function finderControls(filters, compact) {
   const times = Array.from({ length: 24 }, (_, i) => 480 + i * 30);
   return (
     '<form class="finder-controls" data-finder>' +
+    (compact
+      ? '<label class="home-query">装置名・用途・キーワード<span class="search-box">' +
+        icon("search") +
+        '<input name="q" type="search" maxlength="120" placeholder="例：液クロ、吸光度、観察室" aria-label="装置を検索"></span></label>'
+      : "") +
     '<label>利用日<input type="date" name="date" required min="' +
     state.today +
     '" value="' +
@@ -201,114 +208,42 @@ function chooseWait(device) {
 }
 function availabilityScreen() {
   const filters = activeSearch;
-  const devices = state.instruments.filter(
-    (d) => !filters.device || filters.device === d.id,
-  );
-  let availableCount = 0;
-  const results = devices.map((d) => {
-    const free = freeMinutes(state, filters.date, d.id);
-    const starts = [...free].filter(
-      (start) => start >= filters.from && fits(free, start, filters.duration),
-    );
-    let controls, status, color;
-    if (starts.length) {
-      availableCount++;
-      status = "予約可能";
-      color = "aqua";
-      controls =
-        '<div class="slot-picker"><label>利用枠<select aria-label="' +
-        esc(d.name) +
-        'の利用枠">' +
-        starts
-          .map((n) =>
-            option(n, time(n) + " – " + time(n + filters.duration), false),
-          )
-          .join("") +
-        "</select></label>" +
-        '<button class="primary" data-pick="' +
-        d.id +
-        '">この枠を予約</button></div>';
-    } else if (d.servicing) {
-      status = "点検中";
-      color = "amber";
-      controls =
-        '<button class="secondary" data-device="' +
-        d.id +
-        '">装置詳細</button>';
-    } else if (!canBook(d, filters.date)) {
-      status = pendingAccess(d.id, filters.date)
-        ? "申請を審査中"
-        : "利用承認が必要";
-      color = "amber";
-      controls = pendingAccess(d.id, filters.date)
-        ? '<a class="secondary" href="#access">申請状況を見る</a>'
-        : '<button class="secondary" data-apply="' +
-          d.id +
-          '" data-for-date="' +
-          filters.date +
-          '">利用資格を申請</button>';
-    } else {
-      status = "条件に合う空きなし";
-      color = "neutral";
-      const choices = waitChoices(d.id, filters);
-      controls =
-        choices.length && choices.every((c) => c.joined)
-          ? '<a class="secondary" href="#waitlist">登録済みの待ち枠を見る</a>'
-          : choices.length
-            ? '<button class="secondary" data-wait-options="' +
-              d.id +
-              '">キャンセル待ちの枠を見る</button>'
-            : '<a class="secondary" href="' +
-              finderLink({
-                ...filters,
-                device: d.id,
-                date: shift(filters.date, 1),
-              }) +
-              '">翌日の空き枠を見る</a>';
-    }
-    return {
-      available: !!starts.length,
-      html:
-        '<article class="result-card"><div class="result-device"><span class="device-symbol">' +
-        icon(typeIcons[d.id - 1]) +
-        '</span><div><div class="result-meta">' +
-        esc(d.code) +
-        " · " +
-        esc(d.room) +
-        "</div><h3>" +
-        esc(d.name) +
-        '</h3></div></div><span class="tag ' +
-        color +
-        '">' +
-        status +
-        "</span>" +
-        controls +
-        "</article>",
-    };
-  });
-  main.innerHTML =
-    '<div class="pagetitle"><h1>空き枠を探す</h1></div><section class="panel search-panel">' +
-    finderControls(filters, false) +
-    '<p id="finder-pending" role="status" hidden>「条件を更新」で新しい条件の空き枠を表示します。</p></section><div id="finder-results"><div class="results-heading"><div><h2>' +
+  if (comparisonUser !== identity.user.id) {
+    comparison.clear();
+    comparisonUser = identity.user.id;
+  }
+  const catalog = page() === "devices";
+  const dateSummary =
     pretty(filters.date) +
-    "</h2><p>" +
+    " · " +
     time(filters.from) +
     "以降 · " +
     filters.duration +
-    "分 · 日本時間</p></div><strong>予約可能 " +
-    availableCount +
-    " 台</strong></div>" +
-    (availableCount
-      ? ""
-      : '<div class="no-slots"><strong>この条件で予約できる装置はありません。</strong><a class="plain" href="' +
-        finderLink({ ...filters, date: shift(filters.date, 1) }) +
-        '">翌日を調べる</a></div>') +
-    '<div class="result-list">' +
-    results
-      .sort((a, b) => Number(b.available) - Number(a.available))
-      .map((r) => r.html)
-      .join("") +
-    "</div></div>";
+    "分（日本時間）" +
+    (filters.device
+      ? " · " + esc(instrument(filters.device)?.name || "指定した装置")
+      : "");
+  main.innerHTML =
+    '<div class="pagetitle"><h1>' +
+    pages[page()] +
+    "</h1></div>" +
+    (catalog ? catalogControls(filters) : "") +
+    '<details class="panel search-panel booking-conditions" ' +
+    (!catalog && !new URLSearchParams(location.hash.split("?")[1]).has("date")
+      ? "open"
+      : "") +
+    "><summary><strong>予約条件</strong><span>" +
+    dateSummary +
+    "</span></summary>" +
+    finderControls(filters, false) +
+    '<p id="finder-pending" role="status" hidden>「条件を更新」で新しい条件の空き枠を表示します。</p></details>' +
+    (!catalog ? catalogControls(filters) : "") +
+    '<div id="finder-results">' +
+    catalogResults() +
+    '</div><div id="compare-bar">' +
+    comparisonBar() +
+    "</div>";
+  updateFacetCount();
 }
 function syncFinderDraft() {
   const results = $("#finder-results");
@@ -352,6 +287,13 @@ function dashboardIntro() {
     "　／　共有機器室</p><h1>装置予約ダッシュボード</h1></div></div>" +
     '<div class="hero-search"><div class="section-title"><h2>空き枠を探す</h2><button type="button" class="plain" data-new>新規予約</button></div>' +
     finderControls(finderDefaults(), true) +
+    (state.ops.favorites.length
+      ? '<a class="plain saved-shortcut" href="' +
+        finderLink({ ...finderDefaults(), favorites: "1" }) +
+        '">' +
+        icon("bookmark") +
+        "お気に入りの空き枠を見る</a>"
+      : "") +
     "</div></section>" +
     actions.join("") +
     (next

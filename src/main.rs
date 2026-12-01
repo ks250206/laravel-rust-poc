@@ -182,6 +182,32 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                     Response::new(include_str!("../public/style.css"))
                         .with_header("content-type", "text/css; charset=utf-8")
                 });
+                r.get("/catalog.js", || async {
+                    Response::new(include_str!("../public/catalog.js"))
+                        .with_header("content-type", "text/javascript; charset=utf-8")
+                });
+                r.get("/fonts/ui-400.woff2", || async {
+                    Response::new(&include_bytes!("../public/fonts/ui-400.woff2")[..])
+                        .with_header("content-type", "font/woff2")
+                        .with_header("cache-control", "public, max-age=86400")
+                });
+                r.get("/fonts/ui-700.woff2", || async {
+                    Response::new(&include_bytes!("../public/fonts/ui-700.woff2")[..])
+                        .with_header("content-type", "font/woff2")
+                        .with_header("cache-control", "public, max-age=86400")
+                });
+                r.get("/fonts/IBMPlexSansJP-Regular.woff2", || async {
+                    Response::new(
+                        &include_bytes!("../public/fonts/IBMPlexSansJP-Regular.woff2")[..],
+                    )
+                    .with_header("content-type", "font/woff2")
+                    .with_header("cache-control", "public, max-age=86400")
+                });
+                r.get("/fonts/IBMPlexSansJP-Bold.woff2", || async {
+                    Response::new(&include_bytes!("../public/fonts/IBMPlexSansJP-Bold.woff2")[..])
+                        .with_header("content-type", "font/woff2")
+                        .with_header("cache-control", "public, max-age=86400")
+                });
                 r.get("/availability.js", || async {
                     Response::new(include_str!("../public/availability.js"))
                         .with_header("content-type", "text/javascript; charset=utf-8")
@@ -235,6 +261,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                     r.post("/api/waitlist/{id}/accept", operations::accept);
                     r.post("/api/access", operations::apply);
                     r.post("/api/access/{id}/decision", operations::decide);
+                    r.put("/api/instruments/{id}/favorite", operations::favorite);
                     r.put("/api/instruments/{id}/manager", operations::manager);
                     r.post("/api/bookings", reserve);
                     r.put("/api/bookings/{id}", update);

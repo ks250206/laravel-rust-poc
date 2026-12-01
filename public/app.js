@@ -98,9 +98,7 @@ async function api(path, options = {}) {
 let day = jstDate(),
   state,
   version = 0,
-  timer,
-  category = "",
-  keyword = "";
+  timer;
 const page = () => {
   const route = location.hash.slice(1).split("?")[0];
   return Object.hasOwn(pages, route) ? route : "dashboard";
@@ -329,15 +327,6 @@ function cards(list) {
     "</div>"
   );
 }
-function filtered() {
-  return state.instruments.filter(
-    (d) =>
-      (!category || d.category === category) &&
-      [d.name, d.code, d.room].some((v) =>
-        v.toLowerCase().includes(keyword.trim().toLowerCase()),
-      ),
-  );
-}
 function bookingsList(list) {
   return list
     .map(
@@ -369,7 +358,9 @@ function render() {
     if (a.dataset.page === current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  if (current === "availability") return availabilityScreen();
+  const discovering = current === "availability" || current === "devices";
+  syncDiscoveryLinks();
+  if (discovering) return availabilityScreen();
   if (current === "access") return accessScreen();
   if (current === "waitlist") return waitScreen();
   if (current === "reports") return reportScreen();
@@ -392,26 +383,6 @@ function render() {
       (bookingsList(list) ||
         '<p class="empty">この日の予約はありません。</p>') +
       "</section>";
-  } else if (current === "devices") {
-    const categories = [...new Set(state.instruments.map((d) => d.category))];
-    main.innerHTML =
-      title("INSTRUMENTS", pages[current]) +
-      '<div class="tools"><input type="search" id="search" aria-label="装置を検索" placeholder="装置名・管理番号・設置室で検索" value="' +
-      esc(keyword) +
-      '"><select id="category" aria-label="装置カテゴリ"><option value="">すべてのカテゴリ</option>' +
-      categories
-        .map(
-          (c) =>
-            "<option " +
-            (category === c ? "selected" : "") +
-            ">" +
-            c +
-            "</option>",
-        )
-        .join("") +
-      '</select></div><div id="results">' +
-      cards(filtered()) +
-      "</div>";
   } else {
     main.innerHTML = myBookings();
   }
@@ -429,7 +400,9 @@ async function load() {
       state = null;
       return authScreen();
     }
-    const search = page() === "availability" ? finderParams() : null;
+    const search = ["availability", "devices"].includes(page())
+      ? finderParams()
+      : null;
     if (search) day = search.date;
     const fresh = await api("/api/state/" + day);
     if (current !== version) return;
@@ -447,12 +420,28 @@ async function load() {
           button.parentElement.querySelector("select").value,
         ])
       : [];
+    const searchFocus = samePage && document.activeElement?.dataset.discovery;
+    const conditionsOpen =
+      samePage && main.querySelector(".booking-conditions")?.open;
+    const refineOpen = samePage && main.querySelector(".catalog-refine")?.open;
+    const searchCursor =
+      samePage && document.activeElement?.id === "search"
+        ? [
+            document.activeElement.selectionStart,
+            document.activeElement.selectionEnd,
+          ]
+        : null;
     const focus =
       samePage && document.activeElement?.closest("[data-finder]")
         ? document.activeElement.name
         : "";
     state = fresh;
-    activeSearch = search;
+    activeSearch = search
+      ? {
+          ...search,
+          ...searchParams(new URLSearchParams(location.hash.split("?")[1])),
+        }
+      : null;
     startLive();
     render();
     main.dataset.route = location.hash;
@@ -461,6 +450,18 @@ async function load() {
       for (const [key, value] of draft) refreshed.elements[key].value = value;
       if (focus) refreshed.elements[focus]?.focus({ preventScroll: true });
     }
+    const conditions = main.querySelector(".booking-conditions");
+    if (samePage && conditions) conditions.open = !!conditionsOpen;
+    const refine = main.querySelector(".catalog-refine");
+    if (samePage && refine) refine.open = !!refineOpen;
+    if (searchCursor) {
+      const field = $("#search");
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(...searchCursor);
+    } else if (searchFocus)
+      main
+        .querySelector('[data-discovery="' + searchFocus + '"]')
+        ?.focus({ preventScroll: true });
     syncFinderDraft();
     for (const [device, value] of selected) {
       const select = main
@@ -490,20 +491,59 @@ function show(html) {
   heading?.focus({ preventScroll: true });
 }
 function deviceDetail(d) {
+  const slot = activeSearch && catalogSlot(d, activeSearch);
+  let reserve = "";
+  if (slot?.starts.length) {
+    const picker = main.querySelector('[data-pick="' + d.id + '"]');
+    const selected = Number(
+      picker?.parentElement.querySelector("select").value,
+    );
+    const start = slot.starts.includes(selected) ? selected : slot.starts[0];
+    reserve = slotBookingButton(
+      d.id,
+      start,
+      time(start) + "–" + time(start + activeSearch.duration) + " を予約",
+    );
+  } else if (!d.servicing && canBook(d, day)) {
+    reserve = slot
+      ? '<a class="secondary" href="' +
+        finderLink({ ...activeSearch, device: d.id, date: shift(day, 1) }) +
+        '">翌日の空き枠を見る</a>'
+      : '<button class="primary" data-reserve="' +
+        d.id +
+        '">この装置を予約</button>';
+  }
   show(
     '<span class="eyebrow">INSTRUMENT / ' +
-      d.code +
+      esc(d.code) +
       "</span><h2>" +
-      d.name +
+      esc(d.name) +
       "</h2>" +
-      tag(...status(d)) +
+      (slot ? tag(slot.status, slot.color) : tag(...status(d))) +
       '<dl class="details"><dt>設置場所</dt><dd>' +
-      d.room +
+      esc(d.room) +
       "</dd><dt>カテゴリ</dt><dd>" +
-      d.category +
-      "</dd><dt>装置情報</dt><dd>" +
-      d.description +
-      "</dd></dl>" +
+      esc(d.category) +
+      "</dd>" +
+      (d.uses.length
+        ? "<dt>用途</dt><dd>" + esc(d.uses.join("・")) + "</dd>"
+        : "") +
+      (d.specification
+        ? "<dt>主な仕様</dt><dd>" + esc(d.specification) + "</dd>"
+        : "") +
+      "<dt>装置情報</dt><dd>" +
+      esc(d.description) +
+      "</dd>" +
+      (slot
+        ? "<dt>予約条件</dt><dd>" +
+          pretty(activeSearch.date) +
+          " · " +
+          time(activeSearch.from) +
+          "以降 · " +
+          activeSearch.duration +
+          "分</dd>"
+        : "") +
+      "</dl>" +
       deviceAccess(d) +
       (identity.user.role === "admin"
         ? '<p>点検中は新規予約を停止します。登録済みの予約は保持されます。</p><button class="secondary" data-maintain="' +
@@ -512,13 +552,7 @@ function deviceDetail(d) {
           (d.servicing ? "点検を終了" : "点検を開始") +
           "</button>"
         : "") +
-      (d.servicing || !canBook(d, day)
-        ? ""
-        : '<div class="actions"><button class="primary" data-reserve="' +
-          d.id +
-          '">' +
-          icon("plus") +
-          "この装置を予約</button></div>"),
+      (reserve ? '<div class="actions">' + reserve + "</div>" : ""),
   );
 }
 function bookingDetail(b) {
@@ -748,6 +782,24 @@ main.addEventListener("click", (e) => {
   const target = e.target.closest("button,[data-track]");
   if (!target) return;
   const v = target.dataset;
+  if (v.save) return saveInstrument(target, Number(v.save));
+  if (v.purpose) {
+    updateDiscovery({ q: activeSearch.q === v.purpose ? "" : v.purpose });
+    $("#search").value = activeSearch.q;
+    return;
+  }
+  if ("clearSearch" in v) {
+    updateDiscovery({ ...filterDefaults, device: 0 }, true);
+    $("#search").focus();
+    return;
+  }
+  if ("openCompare" in v) return openComparison();
+  if ("clearCompare" in v) {
+    comparison.clear();
+    drawDiscovery();
+    main.querySelector("[data-compare]")?.focus();
+    return;
+  }
   if (v.pick) {
     const filters = activeSearch;
     return form(
@@ -791,23 +843,50 @@ main.addEventListener("change", (e) => {
     day = e.target.value;
     load();
   }
-  if (e.target.id === "category") {
-    category = e.target.value;
-    $("#results").innerHTML = cards(filtered());
+  const t = e.target;
+  if (t.dataset.discovery) {
+    const key = t.dataset.discovery;
+    updateDiscovery({
+      [key]: t.type === "checkbox" ? (t.checked ? "1" : "") : t.value,
+    });
+    if (key === "sort")
+      main
+        .querySelector('[data-discovery="sort"]')
+        .focus({ preventScroll: true });
+  }
+  if (t.dataset.compare) {
+    const id = Number(t.dataset.compare);
+    if (t.checked && comparison.size >= 3) {
+      t.checked = false;
+      toast("比較する装置は3台まで選べます。");
+      return;
+    }
+    if (t.checked) comparison.add(id);
+    else comparison.delete(id);
+    $("#compare-bar").innerHTML = comparisonBar();
   }
 });
+function searchTyped(e) {
+  if (e.target.id === "search" && !e.isComposing)
+    updateDiscovery({ q: e.target.value });
+}
 main.addEventListener("input", (e) => {
   if (e.target.closest("[data-finder]")) syncFinderDraft();
-  if (e.target.id === "search") {
-    keyword = e.target.value;
-    $("#results").innerHTML = cards(filtered());
-  }
+  searchTyped(e);
 });
+main.addEventListener("compositionend", searchTyped);
 modal.addEventListener("click", async (e) => {
   const t = e.target.closest("button");
   if (e.target === modal || t?.matches(".close,[data-close]"))
     return modal.close();
   if (!t) return;
+  if (t.dataset.compareDetail)
+    return deviceDetail(instrument(t.dataset.compareDetail));
+  if (t.dataset.bookSlot) {
+    const id = Number(t.dataset.bookSlot);
+    const start = Number(t.dataset.start);
+    return form(id, start, null, activeSearch);
+  }
   if (t.dataset.calendar)
     return downloadCalendar(
       state.bookings.find((b) => b.id === Number(t.dataset.calendar)),
@@ -893,10 +972,13 @@ main.addEventListener("submit", (e) => {
   if (!e.target.matches("[data-finder]")) return;
   e.preventDefault();
   const params = {
-    ...finderDefaults(),
+    ...(activeSearch || finderDefaults()),
     ...Object.fromEntries(new FormData(e.target)),
   };
-  const link = finderLink(params);
+  const link = discoveryLink(
+    page() === "devices" ? "devices" : "availability",
+    params,
+  );
   if (location.hash === link) load();
   else location.hash = link;
 });

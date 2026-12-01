@@ -444,6 +444,22 @@ class Reservations(unittest.TestCase):
             200,
         )
 
+    def test_favorites_are_private_persistent_and_idempotent(self):
+        other = self.member("colleague")
+        path = "/api/instruments/3/favorite"
+        for _ in range(2):
+            self.assertEqual(self.call("PUT", path, {"saved": True})[0], 200)
+        self.assertEqual(self.operations(self.browser)["favorites"], [3])
+        self.assertEqual(self.operations(other)["favorites"], [])
+        self.stop()
+        self.start()
+        self.assertEqual(self.operations(self.browser)["favorites"], [3])
+        self.assertEqual(
+            self.call("PUT", "/api/instruments/999/favorite", {"saved": True})[0], 404
+        )
+        self.assertEqual(self.call("PUT", path, {"saved": False})[0], 200)
+        self.assertEqual(self.operations(self.browser)["favorites"], [])
+
     def test_migrations_adopt_existing_database(self):
         self.stop()
         self.db = self.tmp.name + "/legacy.sqlite3"
@@ -462,6 +478,8 @@ class Reservations(unittest.TestCase):
         self.assertEqual([r["purpose"] for r in state["bookings"]], ["継続予約"])
         self.assertFalse(state["bookings"][0]["mine"])
         self.assertEqual(len(state["instruments"]), 6)
+        by_code = {d["code"]: d for d in state["instruments"]}
+        self.assertIn("HPLC", by_code["HPL-03"]["aliases"])
         with sqlite3.connect(self.db) as upgraded:
             self.assertTrue(
                 upgraded.execute("SELECT count(*) FROM migrations").fetchone()[0]

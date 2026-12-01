@@ -321,6 +321,39 @@ fn records(c: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::
         })?
         .collect()
 }
+#[derive(Deserialize, Validate)]
+pub struct Favorite {
+    saved: bool,
+}
+pub async fn favorite(
+    user: Authenticated<User>,
+    Params(id): Params<i64>,
+    Json(form): Json<Favorite>,
+) -> laravel::Result<Json<Value>> {
+    accounts::query(move |mut c| {
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM instruments WHERE id=?)",
+            [id],
+            |row| row.get(0),
+        )?;
+        laravel::abort_unless(exists, 404)?;
+        if form.saved {
+            tx.execute(
+                "INSERT INTO favorite_instruments(user_id,instrument) VALUES(?,?) ON CONFLICT DO NOTHING",
+                params![user.id, id],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM favorite_instruments WHERE user_id=? AND instrument=?",
+                params![user.id, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Json(json!({"saved":form.saved})))
+    }).await
+}
+
 pub async fn snapshot(user: &User, day: &str) -> laravel::Result<Value> {
     let day = day.to_owned();
     let (id, admin) = (user.id, user.role == "admin");
@@ -335,6 +368,10 @@ pub async fn snapshot(user: &User, day: &str) -> laravel::Result<Value> {
         JOIN users u ON u.id=r.user_id LEFT JOIN users reviewer ON reviewer.id=r.reviewer WHERE r.user_id=?1 OR i.manager_id=?1 OR ?2 ORDER BY r.id DESC",params![id,admin])?;
         let holds=records(&tx,"SELECT instrument,day,start,finish FROM waitlist WHERE status='offered' AND deadline>unixepoch() AND day=?",[day])?;
         let notes=records(&tx,"SELECT message,created_at FROM notices WHERE user_id=? ORDER BY id DESC LIMIT 30",[id])?;
-        Ok(json!({"waits":waits,"requests":requests,"notices":notes,"holds":holds}))
+        let favorites = tx
+            .prepare("SELECT instrument FROM favorite_instruments WHERE user_id=? ORDER BY instrument")?
+            .query_map([id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"favorites":favorites,"waits":waits,"requests":requests,"notices":notes,"holds":holds}))
     }).await
 }
