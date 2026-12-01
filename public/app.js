@@ -1,5 +1,7 @@
 "use strict";
 const paths = {
+  search: '<circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>',
   calendar:
     '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 11h18m-13 4h2m3 0h2"/>',
@@ -36,6 +38,7 @@ const main = $("#main"),
 const pages = {
   dashboard: "ダッシュボード",
   schedule: "予約スケジュール",
+  availability: "空き枠を探す",
   devices: "装置カタログ",
   mine: "自分の予約",
   account: "アカウント",
@@ -98,10 +101,10 @@ let day = jstDate(),
   timer,
   category = "",
   keyword = "";
-const page = () =>
-  Object.hasOwn(pages, location.hash.slice(1))
-    ? location.hash.slice(1)
-    : "dashboard";
+const page = () => {
+  const route = location.hash.slice(1).split("?")[0];
+  return Object.hasOwn(pages, route) ? route : "dashboard";
+};
 const instrument = (id) => state.instruments.find((d) => d.id === Number(id));
 const newButton =
   '<button class="primary" data-new>' + icon("plus") + "新規予約</button>";
@@ -123,6 +126,17 @@ function updateClock() {
 }
 updateClock();
 setInterval(updateClock, 10000);
+// Refresh the date boundary, active reservations and expired offers in an otherwise idle tab.
+setInterval(() => {
+  if (
+    identity.user &&
+    !document.hidden &&
+    !modal.open &&
+    page() !== "account" &&
+    !document.activeElement?.matches("input,textarea,select")
+  )
+    load();
+}, 60000);
 function status(d) {
   if (d.servicing) return ["メンテナンス", "amber"];
   const used = state.bookings.some(
@@ -355,17 +369,14 @@ function render() {
     if (a.dataset.page === current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
+  if (current === "availability") return availabilityScreen();
   if (current === "access") return accessScreen();
   if (current === "waitlist") return waitScreen();
   if (current === "reports") return reportScreen();
   if (current === "account") return accountScreen();
   if (current === "dashboard") {
     main.innerHTML =
-      '<section class="hero"><div><div class="eyebrow">LABORATORY OVERVIEW</div><h1>装置予約ダッシュボード</h1><p>' +
-      pretty(state.today) +
-      "　｜　共有機器室</p>" +
-      newButton +
-      "</div></section>" +
+      dashboardIntro() +
       metrics() +
       timeline() +
       '<div class="cataloghead"><h2>装置カタログ</h2><a class="plain" href="#devices">すべての装置を見る</a></div>' +
@@ -402,19 +413,12 @@ function render() {
       cards(filtered()) +
       "</div>";
   } else {
-    const mine = state.bookings.filter((b) => b.mine);
-    main.innerHTML =
-      title("MY BOOKINGS", pages[current]) +
-      '<section class="panel"><div class="panelhead"><h2>自分が作成した予約</h2><span>' +
-      mine.length +
-      " 件</span></div>" +
-      (bookingsList(mine) ||
-        '<div class="empty">自分の予約はまだありません。新規予約から登録できます。</div>') +
-      "</section>";
+    main.innerHTML = myBookings();
   }
 }
 async function load() {
   const current = ++version;
+  if (state && main.dataset.route !== location.hash) main.inert = true;
   try {
     const session = await api("/api/session");
     if (current !== version) return;
@@ -425,6 +429,8 @@ async function load() {
       state = null;
       return authScreen();
     }
+    const search = page() === "availability" ? finderParams() : null;
+    if (search) day = search.date;
     const fresh = await api("/api/state/" + day);
     if (current !== version) return;
     document.body.classList.remove("signed-out");
@@ -432,20 +438,56 @@ async function load() {
       identity.user.name +
       " · " +
       (identity.user.role === "admin" ? "管理者" : "メンバー");
+    const samePage = main.dataset.route === location.hash;
+    const finder = samePage && main.querySelector("[data-finder]");
+    const draft = finder ? new FormData(finder) : null;
+    const selected = samePage
+      ? [...main.querySelectorAll("[data-pick]")].map((button) => [
+          button.dataset.pick,
+          button.parentElement.querySelector("select").value,
+        ])
+      : [];
+    const focus =
+      samePage && document.activeElement?.closest("[data-finder]")
+        ? document.activeElement.name
+        : "";
     state = fresh;
+    activeSearch = search;
     startLive();
     render();
+    main.dataset.route = location.hash;
+    const refreshed = main.querySelector("[data-finder]");
+    if (draft && refreshed) {
+      for (const [key, value] of draft) refreshed.elements[key].value = value;
+      if (focus) refreshed.elements[focus]?.focus({ preventScroll: true });
+    }
+    syncFinderDraft();
+    for (const [device, value] of selected) {
+      const select = main
+        .querySelector('[data-pick="' + device + '"]')
+        ?.parentElement.querySelector("select");
+      if (select && [...select.options].some((o) => o.value === value))
+        select.value = value;
+    }
   } catch (err) {
     if (current === version)
       main.innerHTML =
         '<section class="panel empty"><p>' +
         esc(err.message) +
         '</p><button data-retry class="secondary">再読み込み</button></section>';
+  } finally {
+    if (current === version) main.inert = false;
   }
 }
 function show(html) {
   body.innerHTML = html;
+  const heading = body.querySelector("h2");
+  if (heading) {
+    heading.id = "dialog-title";
+    heading.tabIndex = -1;
+  }
   if (!modal.open) modal.showModal();
+  heading?.focus({ preventScroll: true });
 }
 function deviceDetail(d) {
   show(
@@ -470,7 +512,7 @@ function deviceDetail(d) {
           (d.servicing ? "点検を終了" : "点検を開始") +
           "</button>"
         : "") +
-      (d.servicing
+      (d.servicing || !canBook(d, day)
         ? ""
         : '<div class="actions"><button class="primary" data-reserve="' +
           d.id +
@@ -492,11 +534,18 @@ function bookingDetail(b) {
       time(b.start) +
       " – " +
       time(b.finish) +
-      " JST</dd><dt>予約者</dt><dd>" +
+      " JST</dd><dt>設置場所</dt><dd>" +
+      esc(instrument(b.instrument).room) +
+      "</dd><dt>予約者</dt><dd>" +
       esc(b.researcher) +
       "</dd><dt>利用目的</dt><dd>" +
       esc(b.purpose) +
       "</dd></dl>" +
+      (b.mine
+        ? '<button type="button" class="plain" data-calendar="' +
+          b.id +
+          '">カレンダーに保存（.ics）</button>'
+        : "") +
       waitButton(b) +
       (canCancel
         ? '<div class="actions"><button class="secondary danger" data-confirm="' +
@@ -508,13 +557,14 @@ function bookingDetail(b) {
   );
 }
 let formGeneration = 0;
-function form(deviceId, start, editing) {
+function form(deviceId, start, editing, requested) {
   const first =
     state.instruments.find(
       (d) => !d.servicing && canBook(d, editing?.day || day),
     ) || state.instruments.find((d) => !d.servicing);
   if (!first) return toast("すべての装置が点検中です。");
   const initialDay =
+    requested?.date ||
     editing?.day ||
     (day <= state.today && state.minute > 1170
       ? shift(state.today, 1)
@@ -526,7 +576,7 @@ function form(deviceId, start, editing) {
       (editing ? "EDIT BOOKING" : "NEW BOOKING") +
       "</span><h2>" +
       (editing ? "予約の変更" : "装置の新規予約") +
-      '</h2><form id="bookingform"><label class="field">装置<select name="instrument">' +
+      '</h2><form id="bookingform"><label class="field">装置<select aria-label="装置" name="instrument">' +
       state.instruments
         .filter((d) => !d.servicing)
         .map(
@@ -546,7 +596,7 @@ function form(deviceId, start, editing) {
       state.today +
       '" value="' +
       initialDay +
-      '"></label><div class="twocol"><label class="field">開始<select name="start" required></select></label><label class="field">終了<select name="finish" required></select></label></div><label class="field">予約者名<input readonly value="' +
+      '"></label><div class="twocol"><label class="field">開始<select aria-label="開始" name="start" required></select></label><label class="field">終了<select aria-label="終了" name="finish" required></select></label></div><label class="field">予約者名<input readonly value="' +
       esc(identity.user.name) +
       '"></label><label class="field">利用目的<textarea name="purpose" required maxlength="160" rows="2" placeholder="観察する試料や測定内容など">' +
       esc(editing?.purpose || "") +
@@ -557,6 +607,8 @@ function form(deviceId, start, editing) {
   const f = $("#bookingform"),
     fields = f.elements;
   let available = new Set();
+  let duration =
+    requested?.duration ?? (editing ? editing.finish - editing.start : 30);
   function finishOptions() {
     const from = Number(fields.start.value),
       options = [];
@@ -564,8 +616,17 @@ function form(deviceId, start, editing) {
     fields.finish.innerHTML = options
       .map((n) => '<option value="' + n + '">' + time(n) + "</option>")
       .join("");
+    if (options.includes(from + duration))
+      fields.finish.value = from + duration;
+    else if (options.length) {
+      fields.finish.insertAdjacentHTML(
+        "afterbegin",
+        '<option value="" disabled>終了時刻を選ぶ</option>',
+      );
+      fields.finish.value = "";
+    }
   }
-  async function slots(preferred) {
+  async function slots(preferred, end) {
     const sequence = ++formGeneration;
     available = new Set();
     fields.start.replaceChildren();
@@ -576,32 +637,24 @@ function form(deviceId, start, editing) {
     try {
       const data = await api("/api/state/" + fields.day.value);
       if (sequence !== formGeneration || !f.isConnected) return;
-      if (
-        !canBook(
-          instrument(Number(fields.instrument.value)),
-          fields.day.value,
-          data,
-        )
-      ) {
+      const device = data.instruments.find(
+        (d) => d.id === Number(fields.instrument.value),
+      );
+      if (!device || device.servicing) {
+        f.querySelector(".error").textContent =
+          "この装置は現在予約できません。別の装置を選んでください。";
+        return;
+      }
+      if (!canBook(device, fields.day.value, data)) {
         f.querySelector(".error").innerHTML =
           '講習修了または利用日の例外承認が必要です。 <button type="button" class="plain" data-apply="' +
-          Number(fields.instrument.value) +
+          device.id +
+          '" data-for-date="' +
+          fields.day.value +
           '">申請する</button>';
         return;
       }
-      const taken = data.bookings
-        .concat(data.ops.holds)
-        .filter(
-          (b) =>
-            (!editing || b.id !== editing.id) &&
-            b.day === fields.day.value &&
-            b.instrument === Number(fields.instrument.value),
-        );
-      for (let n = 480; n < 1200; n += 30) {
-        if (fields.day.value === data.today && n < data.minute) continue;
-        if (!taken.some((b) => b.start < n + 30 && b.finish > n))
-          available.add(n);
-      }
+      available = freeMinutes(data, fields.day.value, device.id, editing?.id);
       fields.start.innerHTML = [...available]
         .map(
           (n) =>
@@ -615,15 +668,24 @@ function form(deviceId, start, editing) {
         )
         .join("");
       finishOptions();
-      if (
-        editing &&
-        preferred === editing.start &&
-        [...fields.finish.options].some(
-          (o) => Number(o.value) === editing.finish,
-        )
-      )
-        fields.finish.value = editing.finish;
-      f.querySelector('[type="submit"]').disabled = !available.size;
+      const changed =
+        preferred !== undefined &&
+        (!available.has(preferred) ||
+          (end !== undefined && !fits(available, preferred, end - preferred)));
+      const submit = f.querySelector('[type="submit"]');
+      if (changed && available.size) {
+        fields.start.insertAdjacentHTML(
+          "afterbegin",
+          '<option value="" disabled>開始時刻を選び直す</option>',
+        );
+        fields.start.value = "";
+        fields.finish.replaceChildren();
+        f.querySelector(".error").textContent =
+          "選んだ時間帯は予約できません。空いている開始時刻を選び直してください。";
+      } else if (end !== undefined && !changed) {
+        fields.finish.value = end;
+      }
+      submit.disabled = changed || !fields.finish.value;
       if (!available.size)
         f.querySelector(".error").textContent =
           "この日の空き枠はありません。別の日付または装置を選んでください。";
@@ -632,10 +694,29 @@ function form(deviceId, start, editing) {
         f.querySelector(".error").textContent = err.message;
     }
   }
-  fields.day.onchange = () => slots();
-  fields.instrument.onchange = () => slots();
-  fields.start.onchange = finishOptions;
-  slots(start);
+  const recheck = () =>
+    slots(
+      fields.start.value ? Number(fields.start.value) : undefined,
+      fields.finish.value ? Number(fields.finish.value) : undefined,
+    );
+  fields.day.onchange = recheck;
+  fields.instrument.onchange = recheck;
+  fields.finish.onchange = () => {
+    duration = Number(fields.finish.value) - Number(fields.start.value);
+    f.querySelector('[type="submit"]').disabled = !fields.finish.value;
+    f.querySelector(".error").textContent = "";
+  };
+  fields.start.onchange = () => {
+    finishOptions();
+    f.querySelector('[type="submit"]').disabled = !fields.finish.value;
+    f.querySelector(".error").textContent = fields.finish.value
+      ? ""
+      : "この開始時刻で利用できる終了時刻を選んでください。";
+  };
+  slots(
+    start,
+    editing?.finish ?? (requested ? start + requested.duration : undefined),
+  );
   f.onsubmit = async (e) => {
     e.preventDefault();
     const submit = f.querySelector('[type="submit"]');
@@ -644,17 +725,22 @@ function form(deviceId, start, editing) {
     for (const k of ["instrument", "start", "finish"])
       values[k] = Number(values[k]);
     try {
-      await api(editing ? "/api/bookings/" + editing.id : "/api/bookings", {
-        method: editing ? "PUT" : "POST",
-        body: JSON.stringify(values),
-      });
+      const result = await api(
+        editing ? "/api/bookings/" + editing.id : "/api/bookings",
+        {
+          method: editing ? "PUT" : "POST",
+          body: JSON.stringify(values),
+        },
+      );
       day = values.day;
-      modal.close();
-      await load();
-      toast(editing ? "予約を変更しました。" : "予約を登録しました。");
+      await booked(
+        result.id,
+        editing ? "予約を変更しました" : "予約が確定しました",
+      );
     } catch (err) {
-      await slots(values.start);
-      f.querySelector(".error").textContent = err.message;
+      await slots(values.start, values.finish);
+      const message = f.querySelector(".error");
+      message.prepend(document.createTextNode(err.message + " "));
     }
   };
 }
@@ -662,12 +748,30 @@ main.addEventListener("click", (e) => {
   const target = e.target.closest("button,[data-track]");
   if (!target) return;
   const v = target.dataset;
+  if (v.pick) {
+    const filters = activeSearch;
+    return form(
+      Number(v.pick),
+      Number(target.parentElement.querySelector("select").value),
+      null,
+      filters,
+    );
+  }
+  if (v.waitOptions) return chooseWait(Number(v.waitOptions));
+  if (v.bookingsTab) {
+    bookingTab = v.bookingsTab;
+    receipt = null;
+    render();
+    main.querySelector('[data-bookings-tab="' + bookingTab + '"]').focus();
+    return;
+  }
   if ("retry" in v) return load();
   if ("new" in v) return form();
   if (v.book)
     return bookingDetail(state.bookings.find((b) => b.id === Number(v.book)));
   if (v.device) return deviceDetail(instrument(v.device));
   if (v.track) {
+    if (e.target.closest(".slot")) return;
     if (day < state.today) return toast("過去の日には予約できません。");
     const rect = target.getBoundingClientRect();
     return form(
@@ -693,6 +797,7 @@ main.addEventListener("change", (e) => {
   }
 });
 main.addEventListener("input", (e) => {
+  if (e.target.closest("[data-finder]")) syncFinderDraft();
   if (e.target.id === "search") {
     keyword = e.target.value;
     $("#results").innerHTML = cards(filtered());
@@ -703,6 +808,14 @@ modal.addEventListener("click", async (e) => {
   if (e.target === modal || t?.matches(".close,[data-close]"))
     return modal.close();
   if (!t) return;
+  if (t.dataset.calendar)
+    return downloadCalendar(
+      state.bookings.find((b) => b.id === Number(t.dataset.calendar)),
+    );
+  if (t.dataset.viewBook)
+    return bookingDetail(
+      state.bookings.find((b) => b.id === Number(t.dataset.viewBook)),
+    );
   if (t.dataset.maintain) {
     const d = instrument(t.dataset.maintain);
     t.disabled = true;
@@ -727,10 +840,19 @@ modal.addEventListener("click", async (e) => {
   if (t.dataset.reserve) return form(Number(t.dataset.reserve));
   if (t.dataset.confirm) {
     const id = Number(t.dataset.confirm);
+    const booking = state.bookings.find((b) => b.id === id);
     return show(
-      '<span class="eyebrow">CANCEL BOOKING</span><h2>予約を取り消しますか？</h2><p>' +
-        instrument(state.bookings.find((b) => b.id === id).instrument).name +
-        ' の予約枠が空きます。</p><p class="error" role="alert"></p><div class="actions"><button class="secondary" data-close>戻る</button><button class="primary" data-cancel="' +
+      "<h2>予約を取り消しますか？</h2><p><strong>" +
+        esc(instrument(booking.instrument).name) +
+        "</strong><br>" +
+        pretty(booking.day) +
+        "　" +
+        time(booking.start) +
+        "–" +
+        time(booking.finish) +
+        ' JST</p><p>取り消すと、この時間帯を他の方が予約できます。</p><p class="error" role="alert"></p><div class="actions"><button class="secondary" data-view-book="' +
+        id +
+        '">予約詳細に戻る</button><button class="primary destructive" data-cancel="' +
         id +
         '">取り消しを確定</button></div>',
     );
@@ -748,13 +870,50 @@ modal.addEventListener("click", async (e) => {
     }
   }
 });
-window.addEventListener("hashchange", () => {
+function closeMenu() {
+  $(".sidebar").classList.remove("menu-open");
+  $(".menu-toggle").setAttribute("aria-expanded", "false");
+}
+$(".menu-toggle").onclick = () => {
+  const open = $(".sidebar").classList.toggle("menu-open");
+  $(".menu-toggle").setAttribute("aria-expanded", String(open));
+};
+$(".sidebar nav").addEventListener("click", closeMenu);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $(".sidebar").classList.contains("menu-open")) {
+    closeMenu();
+    $(".menu-toggle").focus();
+  }
+});
+$(".skip-link").onclick = (e) => {
+  e.preventDefault();
+  main.focus();
+};
+main.addEventListener("submit", (e) => {
+  if (!e.target.matches("[data-finder]")) return;
+  e.preventDefault();
+  const params = {
+    ...finderDefaults(),
+    ...Object.fromEntries(new FormData(e.target)),
+  };
+  const link = finderLink(params);
+  if (location.hash === link) load();
+  else location.hash = link;
+});
+window.addEventListener("hashchange", async () => {
+  closeMenu();
+  const route = location.hash;
+  if (page() !== "mine") receipt = null;
+  if (page() === "dashboard") day = jstDate();
   modal.close();
-  load();
   window.scrollTo(0, 0);
+  await load();
+  if (location.hash === route && !modal.open)
+    main.focus({ preventScroll: true });
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !modal.open && !main.querySelector("form")) load();
+  if (!document.hidden && identity.user && !modal.open && page() !== "account")
+    load();
 });
 load();
 

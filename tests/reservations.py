@@ -230,6 +230,46 @@ class Reservations(unittest.TestCase):
         self.assertEqual(self.operations(second)["waits"][0]["status"], "offered")
         self.assertEqual(second.call("POST", f"{path}/{second_id}/accept")[0], 200)
 
+    def test_waitlist_subinterval_matches_original_device_and_day(self):
+        colleague = self.member("colleague")
+        booking = self.call(
+            "POST", "/api/bookings", dict(self.payload, start=480, finish=720)
+        )[1]["id"]
+        join = {
+            "booking": booking,
+            "day": self.day,
+            "instrument": 2,
+            "start": 540,
+            "finish": 600,
+            "purpose": "希望の1時間",
+        }
+        for invalid, code in [
+            ({"day": "2093-02-28"}, 409),
+            ({"instrument": 3}, 409),
+            ({"start": 450}, 422),
+            ({"finish": 570, "start": 571}, 422),
+            ({"finish": 615}, 422),
+        ]:
+            self.assertEqual(
+                colleague.call("POST", "/api/waitlist", dict(join, **invalid))[0], code
+            )
+        status, row = colleague.call("POST", "/api/waitlist", join)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("DELETE", f"/api/bookings/{booking}")[0], 200)
+        self.assertEqual(
+            self.call(
+                "POST", "/api/bookings", dict(self.payload, start=600, finish=720)
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            colleague.call("POST", f"/api/waitlist/{row['id']}/accept")[0], 200
+        )
+        bookings = colleague.call("GET", "/api/state/" + self.day)[1]["bookings"]
+        self.assertEqual(
+            [(b["start"], b["finish"]) for b in bookings if b["mine"]], [(540, 600)]
+        )
+
     def test_access_workflow_after_restart_and_manager_scope(self):
         reviewer = self.member("reviewer")
         applicant = self.member("applicant")

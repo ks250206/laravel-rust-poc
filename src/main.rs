@@ -182,6 +182,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                     Response::new(include_str!("../public/style.css"))
                         .with_header("content-type", "text/css; charset=utf-8")
                 });
+                r.get("/availability.js", || async {
+                    Response::new(include_str!("../public/availability.js"))
+                        .with_header("content-type", "text/javascript; charset=utf-8")
+                });
                 r.get("/operations.js", || async {
                     Response::new(include_str!("../public/operations.js"))
                         .with_header("content-type", "text/javascript; charset=utf-8")

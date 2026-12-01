@@ -62,6 +62,10 @@ pub fn reconcile(c: &Connection) -> rusqlite::Result<()> {
 #[derive(Deserialize, Validate)]
 pub struct Join {
     booking: i64,
+    day: Option<String>,
+    instrument: Option<i64>,
+    start: Option<i64>,
+    finish: Option<i64>,
     purpose: String,
 }
 pub async fn join(
@@ -81,6 +85,29 @@ pub async fn join(
             )
             .optional()?
             .ok_or_else(|| conflict("この予約はキャンセル待ちを受け付けていません。"))?;
+        if form.day.as_ref().is_some_and(|expected| expected != &day)
+            || form
+                .instrument
+                .is_some_and(|expected| expected != instrument)
+        {
+            return Err(conflict(
+                "予約先が変更されています。空き枠を検索し直してください。",
+            ));
+        }
+        let (start, finish) = match (form.start, form.finish) {
+            (None, None) => (start, finish),
+            (Some(from), Some(to))
+                if start <= from && from < to && to <= finish && from % 30 == 0 && to % 30 == 0 =>
+            {
+                (from, to)
+            }
+            _ => {
+                return Err(laravel::abort_with(
+                    422,
+                    "対象の予約内で30分単位の時間帯を選んでください。",
+                ));
+            }
+        };
         laravel::abort_unless(permitted(&tx, user.id, instrument, &day)?, 403)?;
         let inserted = tx.execute(
             "INSERT INTO waitlist(user_id,instrument,day,start,finish,purpose)

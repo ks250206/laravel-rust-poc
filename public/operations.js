@@ -44,6 +44,18 @@ function accessScreen() {
       '">' +
       decision +
       "</span>";
+    if (
+      r.user_id === identity.user.id &&
+      r.status === "approved" &&
+      (r.kind === "training" || r.day >= state.today)
+    ) {
+      const filters = { ...finderDefaults(), device: r.instrument };
+      if (r.kind === "exception") filters.date = r.day;
+      actions +=
+        '<a class="secondary" href="' +
+        finderLink(filters) +
+        '">この装置の空きを見る</a>';
+    }
     if (r.can_review && r.status === "pending" && r.decision === null) {
       actions =
         '<button class="secondary" data-deny="' +
@@ -207,7 +219,16 @@ async function reportScreen() {
       $("#report-data").textContent = err.message;
   }
 }
-function operationsForm(title, fields, button, url, method, values, success) {
+function operationsForm(
+  title,
+  fields,
+  button,
+  url,
+  method,
+  values,
+  success,
+  destination,
+) {
   show(
     "<h2>" +
       title +
@@ -228,7 +249,8 @@ function operationsForm(title, fields, button, url, method, values, success) {
         body: JSON.stringify(values(Object.fromEntries(new FormData(f)))),
       });
       modal.close();
-      await load();
+      if (destination && page() !== destination) location.hash = destination;
+      else await load();
       toast(success);
     } catch (err) {
       f.querySelector(".error").textContent = err.message;
@@ -237,7 +259,7 @@ function operationsForm(title, fields, button, url, method, values, success) {
   };
   return f;
 }
-function requestAccess(id) {
+function requestAccess(id, selectedDay = day) {
   const devices = state.instruments.filter((d) => d.restricted);
   const f = operationsForm(
     "利用資格を申請",
@@ -256,7 +278,7 @@ function requestAccess(id) {
         .join("") +
       "</select></label>" +
       '<label class="field">申請種別<select name="kind"><option value="training">講習修了の認定</option><option value="exception">日付限定の例外利用</option></select></label><label class="field" id="exception-date">利用日<input type="date" name="day" value="' +
-      (day < state.today ? state.today : day) +
+      (selectedDay < state.today ? state.today : selectedDay) +
       '" min="' +
       state.today +
       '"></label><label class="field">講習の受講日・申請理由<textarea name="reason" maxlength="200" required></textarea></label>',
@@ -269,6 +291,7 @@ function requestAccess(id) {
       instrument: Number(v.instrument),
     }),
     "担当者に申請しました。",
+    "access",
   );
   const change = () => {
     const limited = f.elements.kind.value === "exception";
@@ -280,16 +303,28 @@ function requestAccess(id) {
   change();
 }
 function deviceAccess(d) {
-  const status = canBook(d, day) ? "利用資格あり" : "承認が必要";
+  const allowed = canBook(d, day);
+  const pending = pendingAccess(d.id, day);
+  const status = allowed
+    ? "利用資格あり"
+    : pending
+      ? "申請を審査中"
+      : "承認が必要";
   return (
     (d.restricted
       ? '<div class="access-block"><span class="tag ' +
-        (canBook(d, day) ? "aqua" : "amber") +
+        (allowed ? "aqua" : "amber") +
         '">' +
         status +
-        '</span> <button class="plain" data-apply="' +
-        d.id +
-        '">利用資格を申請</button><p>審査担当　' +
+        "</span>" +
+        (allowed
+          ? ""
+          : pending
+            ? ' <a href="#access" class="plain">申請状況を見る</a>'
+            : ' <button class="plain" data-apply="' +
+              d.id +
+              '">利用資格を申請</button>') +
+        "<p>審査担当　" +
         esc(d.manager_name || "管理者") +
         "</p></div>"
       : "") +
@@ -334,7 +369,7 @@ document.addEventListener("click", async (e) => {
   const el = e.target.closest("button");
   if (!el) return;
   const v = el.dataset;
-  if ("apply" in v) return requestAccess(Number(v.apply));
+  if ("apply" in v) return requestAccess(Number(v.apply), v.forDate || day);
   if (v.manager)
     return operationsForm(
       "装置責任者を設定",
@@ -347,16 +382,35 @@ document.addEventListener("click", async (e) => {
       (x) => x,
       "装置責任者を更新しました。",
     );
-  if (v.wait)
+  if (v.wait) {
+    const booking = state.bookings.find((b) => b.id === Number(v.wait));
     return operationsForm(
       "キャンセル待ちに登録",
-      '<p>枠が空いたら15分間、または利用開始時刻まで優先して予約できます。</p><label class="field">利用目的<textarea name="purpose" maxlength="160" required></textarea></label>',
+      "<p><strong>" +
+        deviceName(booking.instrument) +
+        "</strong><br>" +
+        pretty(booking.day) +
+        "　" +
+        time(booking.start) +
+        "–" +
+        time(booking.finish) +
+        ' JST</p><p class="hint">枠が空いたら最長15分間、優先して予約できます。</p>' +
+        '<label class="field">利用目的<textarea name="purpose" maxlength="160" required></textarea></label>',
       "登録する",
       "/api/waitlist",
       "POST",
-      (x) => ({ ...x, booking: Number(v.wait) }),
+      (x) => ({
+        ...x,
+        booking: booking.id,
+        instrument: booking.instrument,
+        day: booking.day,
+        start: booking.start,
+        finish: booking.finish,
+      }),
       "キャンセル待ちに登録しました。",
+      "waitlist",
     );
+  }
   let url,
     method = "POST",
     data;
@@ -370,7 +424,11 @@ document.addEventListener("click", async (e) => {
   } else return;
   el.disabled = true;
   try {
-    await api(url, { method, body: data ? JSON.stringify(data) : undefined });
+    const result = await api(url, {
+      method,
+      body: data ? JSON.stringify(data) : undefined,
+    });
+    if (v.accept) return booked(result.id, "優先枠の予約が確定しました");
     await load();
     toast("更新しました。");
   } catch (err) {

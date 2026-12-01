@@ -8,19 +8,32 @@
     <link rel="stylesheet" href="/style.css" />
     <script src="/account.js" defer></script>
     <script src="/operations.js" defer></script>
+    <script src="/availability.js" defer></script>
     <script src="/app.js" defer></script>
   </head>
   <body class="signed-out">
+    <a class="skip-link" href="#main">本文へ移動</a>
     <aside class="sidebar">
       <a class="brand" href="#dashboard"
         ><span class="brandmark" aria-hidden="true">⬡<i></i></span>LabDeck</a
       >
       <div class="workspace">研究室装置予約システム</div>
-      <nav aria-label="メインナビゲーション">
-        <div class="eyebrow navcap">WORKSPACE</div>
+      <button
+        class="menu-toggle"
+        type="button"
+        aria-expanded="false"
+        aria-controls="workspace-nav"
+      >
+        メニュー
+      </button>
+      <nav id="workspace-nav" aria-label="メインナビゲーション">
+        <div class="navcap" aria-hidden="true"></div>
         <a href="#dashboard" data-page="dashboard"
           ><i data-icon="grid"></i>ダッシュボード</a
-        ><a href="#schedule" data-page="schedule"
+        ><a href="#availability" data-page="availability"
+          ><i data-icon="search"></i>空き枠を探す</a
+        >
+        <a href="#schedule" data-page="schedule"
           ><i data-icon="calendar"></i>予約スケジュール</a
         ><a href="#devices" data-page="devices"
           ><i data-icon="box"></i>装置カタログ</a
@@ -55,9 +68,20 @@
           ><i data-icon="clock"></i><span id="clock"></span> JST</span
         >
       </header>
-      <main id="main"><p>予約情報を読み込み中…</p></main>
+      <main id="main" tabindex="-1"><p>予約情報を読み込み中…</p></main>
     </div>
-    <dialog id="modal">
+    <nav class="mobile-bar" aria-label="予約ショートカット">
+      <a href="#dashboard" data-page="dashboard"
+        ><i data-icon="grid"></i>ホーム</a
+      >
+      <a href="#availability" data-page="availability"
+        ><i data-icon="search"></i>空き枠</a
+      >
+      <a href="#mine" data-page="mine"
+        ><i data-icon="bookmark"></i>自分の予約</a
+      >
+    </nav>
+    <dialog id="modal" aria-labelledby="dialog-title">
       <div class="modalwrap">
         <button class="close" aria-label="閉じる" type="button">
           <i data-icon="x"></i>
