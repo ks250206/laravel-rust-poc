@@ -52,6 +52,8 @@ cargo run --locked
 | 別の利用者の予約を画面に反映 | HTTP EventStream（SSE）、または Broadcasting と Reverb | [background.rs](src/background.rs)、[operations.js](public/operations.js) |
 | 装置別の月次集計・CSV・定期出力 | Query Builder の集計、カスタム Console コマンド、Ticks、Scheduler | [reports.rs](src/reports.rs)、[main.rs](src/main.rs) |
 | 予約・装置・利用者の関連とスキーマ更新 | `#[model]`、`HasMany`、`BelongsTo`、関連の一括読み込み、SQLite マイグレーション | [models.rs](src/models.rs)、[migrations](database/migrations) |
+| 予約・キャンセル待ち・申請の排他制御 | Laravel の接続プールから取り出した SQLx 接続（`acquire`）で `BEGIN IMMEDIATE` | [store.rs](src/store.rs)、[operations.rs](src/operations.rs)、[background.rs](src/background.rs) |
+| 初回起動時のサンプルデータ、管理者への昇格 | `#[seeder]` と `migrate --seed`、カスタム Console コマンド | [store.rs](src/store.rs)、[accounts.rs](src/accounts.rs) |
 
 ### 2人でキャンセル待ちを試す
 
@@ -128,7 +130,7 @@ LAB_MAIL_ENABLED=1 MAIL_MAILER=log APP_URL=http://localhost:3000 \
 
 暗号化キーは初回起動時に生成して SQLite に保存し、`APP_KEY` の指定も利用できます。ログインセッションは DB と同じ場所の `*.sessions/` に保存します。HTTPS で運用する場合は `APP_URL` を実際の HTTPS URL に設定します。
 
-画面のソースは `public/`、ルーティングは `src/main.rs`、予約処理は `src/store.rs`、テーブル定義・初期装置データは `database/` にあります。予約変更は単一の SQLite トランザクションで処理し、時間の重複は DB トリガーでも検査します。
+画面のソースは `public/`、ルーティングは `src/main.rs`、予約処理は `src/store.rs`、テーブル定義・初期装置データは `database/` にあります。DB アクセスは Laravel の ORM・Query Builder と、Laravel が管理する接続プール上の SQLx に統一しています。予約変更は単一の `BEGIN IMMEDIATE` トランザクションで処理し、時間の重複は DB トリガーでも検査します。
 
 ## 動作確認
 

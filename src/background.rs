@@ -1,11 +1,17 @@
-use crate::{accounts::query, operations};
+use crate::{
+    operations,
+    store::{self, IMMEDIATE},
+};
 use laravel::{
+    db::{
+        self, col,
+        sqlx::{self, Connection as _},
+    },
     event::Event,
     notification,
     queue::Queueable,
     workflow::{self, Run},
 };
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::sync::watch;
@@ -25,29 +31,24 @@ impl Review {
         }
         let approved = run.wait_for::<bool>(token(self.id)).await?;
         run.step("record decision", async {
-            query(move |c| {
-                let status = if approved { "approved" } else { "denied" };
-                c.execute(
-                    "UPDATE access_requests SET status=?
-                     WHERE id=? AND status='pending' AND decision=?",
-                    params![status, self.id, approved],
-                )?;
-                Ok(())
-            })
-            .await
+            let status = if approved { "approved" } else { "denied" };
+            db::table("access_requests")
+                .filter(col("id").eq(self.id))
+                .filter(col("status").eq("pending"))
+                .filter(col("decision").eq(approved))
+                .update(db::values! { status: status })
+                .await?;
+            Ok(())
         })
         .await
     }
 }
 async fn pending_review(id: i64) -> laravel::Result<bool> {
-    query(move |c| {
-        Ok(c.query_one(
-            "SELECT status='pending' FROM access_requests WHERE id=?",
-            [id],
-            |r| r.get(0),
-        )?)
-    })
-    .await
+    db::table("access_requests")
+        .filter(col("id").eq(id))
+        .filter(col("status").eq("pending"))
+        .exists()
+        .await
 }
 pub async fn ensure_review(id: i64) -> laravel::Result<()> {
     Review { id }
@@ -78,18 +79,17 @@ struct Message {
 #[notification::channel(name = "lab-inbox")]
 impl Inbox {
     async fn send(user: i64, message: Message) -> laravel::Result<()> {
-        query(move |mut c| {
-            let tx = c.transaction()?;
-            tx.execute(
-                "INSERT INTO notices(user_id,event_key,message) VALUES(?,?,?)
-                 ON CONFLICT(event_key) DO NOTHING",
-                params![user, message.key, message.text],
-            )?;
-            tx.execute(
-                "DELETE FROM pending_notices WHERE event_key=?",
-                [message.key],
-            )?;
-            tx.commit()?;
+        db::transaction(async |tx| {
+            db::query!(
+                tx,
+                "INSERT INTO notices(user_id,event_key,message) VALUES({user},{message.key},{message.text})
+                 ON CONFLICT(event_key) DO NOTHING"
+            )
+            .insert()
+            .await?;
+            db::query!(tx, "DELETE FROM pending_notices WHERE event_key={message.key}")
+                .delete()
+                .await?;
             Ok(())
         })
         .await
@@ -114,24 +114,15 @@ struct DeliverInbox {}
 #[laravel::queue::job(name = "lab.deliver-inbox")]
 impl DeliverInbox {
     async fn handle(self) -> laravel::Result<()> {
-        let pending = query(|c| {
-            Ok(c.prepare(
-                "SELECT event_key,user_id,message FROM pending_notices ORDER BY rowid LIMIT 100",
-            )?
-            .query_map([], |r| {
-                Ok((
-                    Recipient(r.get(1)?),
-                    Message {
-                        key: r.get(0)?,
-                        text: r.get(2)?,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
+        let pending = db::query!(
+            "SELECT event_key,user_id,message FROM pending_notices ORDER BY rowid LIMIT 100"
+        )
+        .select_as::<(String, i64, String)>()
         .await?;
-        for (user, msg) in pending {
-            notification::to(&user).send(Alert(msg)).await?;
+        for (key, user, text) in pending {
+            notification::to(&Recipient(user))
+                .send(Alert(Message { key, text }))
+                .await?;
         }
         Ok(())
     }
@@ -167,23 +158,31 @@ pub async fn live() -> laravel::http::sse::EventStream {
     })
 }
 pub async fn sweep() -> laravel::Result<()> {
-    let (pending,decisions)=query(|mut c|{
-        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        operations::reconcile(&tx)?;
-        let pending=tx.query_one("SELECT EXISTS(SELECT 1 FROM pending_notices)",[],|r|r.get::<_,bool>(0))?;
-        let decisions=tx.prepare("SELECT id,decision FROM access_requests WHERE status='pending' AND decision IS NOT NULL")?
-            .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        tx.commit()?;Ok((pending,decisions))
-    }).await?;
+    let (pending, decisions) = {
+        let mut conn = store::writer().await?;
+        let mut tx = conn.begin_with(IMMEDIATE).await?;
+        operations::reconcile(&mut tx).await?;
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_notices)")
+            .fetch_one(&mut *tx)
+            .await?;
+        let decisions: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT id,decision FROM access_requests WHERE status='pending' AND decision IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        (pending, decisions)
+    };
     for (id, value) in decisions {
         process_decision(id, value).await?;
     }
     if pending {
         InboxReady {}.dispatch().await?;
     }
-    let revision =
-        query(|c| Ok(c.query_one("SELECT version FROM activity", [], |r| r.get::<_, i64>(0))?))
-            .await?;
+    let revision = db::table("activity")
+        .value::<i64>("version")
+        .await?
+        .unwrap_or_default();
     if *LIVE.borrow() != revision {
         LIVE.send_replace(revision);
     }

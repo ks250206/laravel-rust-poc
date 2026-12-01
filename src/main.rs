@@ -31,16 +31,7 @@ async fn home() -> Response {
 async fn after_login() -> laravel::http::Redirect {
     laravel::http::Redirect::intended(home, ())
 }
-async fn database(
-    action: impl FnOnce() -> store::Result<Value> + Send + 'static,
-    success: u16,
-) -> Response {
-    let result = tokio::task::spawn_blocking(action)
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("database task: {err}");
-            Err(Failure(500, "処理を完了できませんでした。"))
-        });
+fn respond(result: store::Result<Value>, success: u16) -> Response {
     let (status, body) = match result {
         Ok(v) => (success, v),
         Err(Failure(status, message)) => (status, json!({"error":message})),
@@ -62,7 +53,7 @@ async fn reserve(
     Authenticated(user): Authenticated<User>,
     Json(booking): Json<Booking>,
 ) -> Response {
-    database(move || store::save(None, booking, user), 201).await
+    respond(store::save(None, booking, user).await, 201)
 }
 async fn update(
     Params(id): Params<i64>,
@@ -70,11 +61,11 @@ async fn update(
     Json(booking): Json<Booking>,
 ) -> laravel::Result<Response> {
     accounts::authorize_booking(&user, id).await?;
-    Ok(database(move || store::save(Some(id), booking, user.0), 200).await)
+    Ok(respond(store::save(Some(id), booking, user.0).await, 200))
 }
 async fn cancel(Params(id): Params<i64>, user: Authenticated<User>) -> laravel::Result<Response> {
     accounts::authorize_booking(&user, id).await?;
-    Ok(database(move || store::cancel(id, user.id), 200).await)
+    Ok(respond(store::cancel(id, user.id).await, 200))
 }
 fn main() -> anyhow::Result<std::process::ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,24 +86,18 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             .open(store::path().with_extension("startup.lock"))?;
         lock.lock()?;
         let migrated = std::process::Command::new(std::env::current_exe()?)
-            .args(["migrate", "--force", "--quiet"])
+            .args(["migrate", "--force", "--quiet", "--seed"])
             .status()?;
         anyhow::ensure!(migrated.success(), "SQLite migration failed");
-        store::seed()?;
-    }
-    if args.first().map(String::as_str) == Some("promote") {
-        anyhow::ensure!(args.len() == 2, "Usage: labdeck promote EMAIL");
-        let changed = store::open()?.execute(
-            "UPDATE users SET role='admin' WHERE email=?",
-            [args[1].trim()],
-        )?;
-        anyhow::ensure!(changed == 1, "利用者が見つかりません。");
-        return Ok(std::process::ExitCode::SUCCESS);
     }
     let app = Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_commands(|c, _| {
             c.add::<reports::monthly_report>();
+            c.add::<accounts::promote>();
+        })
+        .with_seeders(|seeders, _| {
+            seeders.discover(env!("CARGO_CRATE_NAME"));
         })
         .with_events(|e, _| {
             background::listeners(e);
@@ -147,10 +132,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         .with_config(move |config, _| {
             use laravel::config::database::ConnectionConfig;
             let path = std::fs::canonicalize(store::path()).expect("opened SQLite database");
-            let options = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(path)
-                .foreign_keys(true)
-                .busy_timeout(std::time::Duration::from_secs(5));
+            let options = store::options(path);
             config.database.default = "lab".into();
             config
                 .database
