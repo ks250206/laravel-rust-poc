@@ -6,9 +6,10 @@
     <meta name="theme-color" content="#101d2d" />
     <title>LabDeck | 研究室装置予約</title>
     <link rel="stylesheet" href="/style.css" />
+    <script src="/account.js" defer></script>
     <script src="/app.js" defer></script>
   </head>
-  <body>
+  <body class="signed-out">
     <aside class="sidebar">
       <a class="brand" href="#dashboard"
         ><span class="brandmark" aria-hidden="true">⬡<i></i></span>LabDeck</a
@@ -37,6 +38,9 @@
           <i data-icon="layers"></i><span>ワークスペース</span><b>/</b
           ><strong id="crumb">ダッシュボード</strong>
         </div>
+        <a class="account-link secondary" href="#account" id="account-link"
+          >アカウント</a
+        >
         <span class="clock"
           ><i data-icon="clock"></i><span id="clock"></span> JST</span
         >

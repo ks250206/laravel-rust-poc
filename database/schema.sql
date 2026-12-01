@@ -16,3 +16,14 @@ CREATE TRIGGER IF NOT EXISTS reserve_available BEFORE INSERT ON bookings BEGIN
  SELECT CASE WHEN EXISTS(SELECT 1 FROM bookings WHERE instrument=NEW.instrument AND day=NEW.day
    AND start<NEW.finish AND finish>NEW.start) THEN RAISE(ABORT,'overlap') END;
 END;
+
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY, email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+ name TEXT NOT NULL, password TEXT, verified_at TEXT, remember_token TEXT,
+ role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member','admin'))
+);
+CREATE TABLE IF NOT EXISTS app_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS social_accounts (
+ provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id),
+ PRIMARY KEY(provider,subject)
+);

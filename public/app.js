@@ -38,6 +38,7 @@ const pages = {
   schedule: "予約スケジュール",
   devices: "装置カタログ",
   mine: "自分の予約",
+  account: "アカウント",
 };
 const typeIcons = ["scope", "spin", "analysis", "pulse", "chip", "scope"];
 const esc = (val) =>
@@ -66,38 +67,26 @@ const pretty = (day) =>
     weekday: "short",
     timeZone: "UTC",
   }).format(new Date(day + "T12:00:00Z"));
-function ownerKey() {
-  let key = localStorage.getItem("labdeck.key");
-  if (!key) {
-    const b = crypto.getRandomValues(new Uint8Array(16));
-    b[6] = (b[6] & 15) | 64;
-    b[8] = (b[8] & 63) | 128;
-    const hex = Array.from(b, (n) => n.toString(16).padStart(2, "0")).join("");
-    key = [
-      hex.slice(0, 8),
-      hex.slice(8, 12),
-      hex.slice(12, 16),
-      hex.slice(16, 20),
-      hex.slice(20),
-    ].join("-");
-    localStorage.setItem("labdeck.key", key);
-  }
-  return key;
-}
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
     headers: {
-      "x-lab-key": ownerKey(),
+      "x-csrf-token": identity.csrf,
       "content-type": "application/json",
       accept: "application/json",
     },
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw Error(
-      result.error || "通信できませんでした。もう一度お試しください。",
-    );
+  if (!response.ok) {
+    const message =
+      result.error ||
+      Object.values(result.errors || {})
+        .flat()
+        .join(" ") ||
+      result.message ||
+      "通信できませんでした。";
+    throw Object.assign(new Error(message), { status: response.status });
+  }
   return result;
 }
 let day = jstDate(),
@@ -250,8 +239,8 @@ function timeline() {
         "</strong></span></button>" +
         (d.servicing
           ? '<div class="track maintenance">' +
-            icon("wrench") +
-            "メンテナンス中</div>"
+            (slots || icon("wrench") + "メンテナンス中") +
+            "</div>"
           : '<div class="track" data-track="' +
             d.id +
             '">' +
@@ -351,6 +340,7 @@ function render() {
     if (a.dataset.page === current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
+  if (current === "account") return accountScreen();
   if (current === "dashboard") {
     main.innerHTML =
       '<section class="hero"><div><div class="eyebrow">LABORATORY OVERVIEW</div><h1>装置予約ダッシュボード</h1><p>' +
@@ -397,7 +387,7 @@ function render() {
     const mine = state.bookings.filter((b) => b.mine);
     main.innerHTML =
       title("MY BOOKINGS", pages[current]) +
-      '<section class="panel"><div class="panelhead"><h2>このブラウザで作成した予約</h2><span>' +
+      '<section class="panel"><div class="panelhead"><h2>自分が作成した予約</h2><span>' +
       mine.length +
       " 件</span></div>" +
       (bookingsList(mine) ||
@@ -408,8 +398,22 @@ function render() {
 async function load() {
   const current = ++version;
   try {
+    const session = await api("/api/session");
+    if (current !== version) return;
+    identity = session;
+    if (location.pathname.startsWith("/reset-password/"))
+      return authScreen("reset");
+    if (!identity.user) {
+      state = null;
+      return authScreen();
+    }
     const fresh = await api("/api/state/" + day);
     if (current !== version) return;
+    document.body.classList.remove("signed-out");
+    $("#account-link").textContent =
+      identity.user.name +
+      " · " +
+      (identity.user.role === "admin" ? "管理者" : "メンバー");
     state = fresh;
     render();
   } catch (err) {
@@ -439,6 +443,13 @@ function deviceDetail(d) {
       "</dd><dt>装置情報</dt><dd>" +
       d.description +
       "</dd></dl>" +
+      (identity.user.role === "admin"
+        ? '<p>点検中は新規予約を停止します。登録済みの予約は保持されます。</p><button class="secondary" data-maintain="' +
+          d.id +
+          '">' +
+          (d.servicing ? "点検を終了" : "点検を開始") +
+          "</button>"
+        : "") +
       (d.servicing
         ? ""
         : '<div class="actions"><button class="primary" data-reserve="' +
@@ -478,6 +489,7 @@ function bookingDetail(b) {
 let formGeneration = 0;
 function form(deviceId, start, editing) {
   const first = state.instruments.find((d) => !d.servicing);
+  if (!first) return toast("すべての装置が点検中です。");
   const initialDay =
     editing?.day ||
     (day <= state.today && state.minute > 1170
@@ -510,8 +522,8 @@ function form(deviceId, start, editing) {
       state.today +
       '" value="' +
       initialDay +
-      '"></label><div class="twocol"><label class="field">開始<select name="start" required></select></label><label class="field">終了<select name="finish" required></select></label></div><label class="field">予約者名<input name="researcher" required maxlength="40" autocomplete="name" value="' +
-      esc(editing?.researcher || localStorage.getItem("labdeck.name") || "") +
+      '"></label><div class="twocol"><label class="field">開始<select name="start" required></select></label><label class="field">終了<select name="finish" required></select></label></div><label class="field">予約者名<input readonly value="' +
+      esc(identity.user.name) +
       '"></label><label class="field">利用目的<textarea name="purpose" required maxlength="160" rows="2" placeholder="観察する試料や測定内容など">' +
       esc(editing?.purpose || "") +
       '</textarea></label><p class="error" role="alert"></p><div class="actions"><button type="button" class="secondary" data-close>閉じる</button><button class="primary" type="submit" disabled>' +
@@ -597,7 +609,6 @@ function form(deviceId, start, editing) {
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(values),
       });
-      localStorage.setItem("labdeck.name", values.researcher);
       day = values.day;
       modal.close();
       await load();
@@ -653,6 +664,23 @@ modal.addEventListener("click", async (e) => {
   if (e.target === modal || t?.matches(".close,[data-close]"))
     return modal.close();
   if (!t) return;
+  if (t.dataset.maintain) {
+    const d = instrument(t.dataset.maintain);
+    t.disabled = true;
+    try {
+      await api("/api/instruments/" + d.id + "/maintenance", {
+        method: "PUT",
+        body: JSON.stringify({ servicing: !d.servicing }),
+      });
+      await load();
+      deviceDetail(instrument(d.id));
+      toast("装置の点検状態を更新しました。");
+    } catch (err) {
+      toast(accountError(err));
+      t.disabled = false;
+    }
+    return;
+  }
   if (t.dataset.edit) {
     const b = state.bookings.find((b) => b.id === Number(t.dataset.edit));
     return form(b.instrument, b.start, b);
@@ -687,6 +715,6 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !modal.open) load();
+  if (!document.hidden && !modal.open && !main.querySelector("form")) load();
 });
 load();

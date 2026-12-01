@@ -938,3 +938,127 @@ dialog::backdrop {
     min-width: 135px;
   }
 }
+.account-link {
+  margin-left: auto;
+  margin-right: 16px;
+  max-width: 48%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: block;
+}
+.account-panel {
+  padding: 22px 24px;
+}
+.account-panel h2 {
+  font-size: 1.12rem;
+  margin: 0 0 16px;
+}
+.account-panel .details {
+  margin: 0;
+}
+.account-panel form {
+  max-width: 420px;
+}
+.signed-out :is(.sidebar, header) {
+  display: none;
+}
+.signed-out .shell {
+  margin: 0;
+}
+.signed-out main {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.auth-shell {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: min(880px, 100%);
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 14px 50px #1020320c;
+}
+.auth-brand {
+  min-height: 455px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 34px;
+  color: white;
+  background:
+    linear-gradient(180deg, #102032b0, #0a2f3cef),
+    url(/microscopes.jpg) 25% 50% / cover;
+}
+.auth-brand .brand {
+  margin: 0;
+}
+.auth-brand .eyebrow {
+  color: var(--mint);
+}
+.auth-brand h1 {
+  margin: 8px 0;
+  font-size: 1.9rem;
+}
+.auth-panel {
+  padding: 33px;
+  align-self: center;
+}
+.auth-panel h2 {
+  font-size: 1.6rem;
+  margin: 0 0 20px;
+}
+.auth-links {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  margin-top: 12px;
+}
+.auth-submit {
+  display: block;
+  width: 100%;
+  text-align: center;
+  margin: 12px 0;
+}
+.remember {
+  font-size: 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 15px 0;
+}
+.account-panel .details dt {
+  white-space: nowrap;
+}
+@media (max-width: 650px) {
+  .auth-shell {
+    grid-template-columns: 1fr;
+    max-width: 430px;
+  }
+  .auth-brand {
+    min-height: 130px;
+    padding: 16px 22px;
+  }
+  .auth-brand h1 {
+    font-size: 1.18rem;
+  }
+  .auth-brand p,
+  .auth-brand .eyebrow {
+    display: none;
+  }
+  .auth-panel {
+    padding: 22px;
+  }
+  .account-link {
+    margin-right: 0;
+    max-width: 40%;
+    font-size: 0.7rem;
+    padding: 4px 6px;
+  }
+  .clock {
+    display: none;
+  }
+}

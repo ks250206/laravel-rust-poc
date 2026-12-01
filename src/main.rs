@@ -1,18 +1,31 @@
+mod accounts;
+mod identity;
 mod store;
+use accounts::{User, Users};
+use laravel::auth::{Authenticate, Authenticated};
+use laravel::http::middleware::Throttle;
 
 use laravel::Application;
-use laravel::http::{Json, Request, Response};
+use laravel::http::{Json, Response};
 use laravel::routing::Params;
 use serde_json::{Value, json};
 use store::{Booking, Failure};
 
-fn owner(request: &Request) -> store::Result<String> {
-    request
-        .header("x-lab-key")
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .filter(|id| id.get_version_num() == 4)
-        .map(|id| id.to_string())
-        .ok_or(Failure(401, "ブラウザの利用キーを確認してください。"))
+fn shell() -> Response {
+    Response::new(include_str!("../public/index.html"))
+        .with_header("content-type", "text/html; charset=utf-8")
+        .with_header("referrer-policy", "no-referrer")
+}
+#[laravel::auth::page(login)]
+async fn login_page() -> Response {
+    shell()
+}
+#[laravel::auth::page(home)]
+async fn home() -> Response {
+    shell()
+}
+async fn after_login() -> laravel::http::Redirect {
+    laravel::http::Redirect::intended(home, ())
 }
 async fn database(
     action: impl FnOnce() -> store::Result<Value> + Send + 'static,
@@ -32,37 +45,61 @@ async fn database(
         .with_status(status)
         .with_header("cache-control", "no-store")
 }
-async fn state(Params(day): Params<String>, req: Request) -> Response {
-    database(move || store::state(day, owner(&req)?), 200).await
+async fn state(Params(day): Params<String>, user: Authenticated<User>) -> Response {
+    database(move || store::state(day, user.id), 200).await
 }
-async fn reserve(req: Request) -> Response {
-    save(None, req).await
+async fn reserve(
+    Authenticated(user): Authenticated<User>,
+    Json(booking): Json<Booking>,
+) -> Response {
+    database(move || store::save(None, booking, user), 201).await
 }
-async fn update(Params(id): Params<i64>, req: Request) -> Response {
-    save(Some(id), req).await
+async fn update(
+    Params(id): Params<i64>,
+    user: Authenticated<User>,
+    Json(booking): Json<Booking>,
+) -> laravel::Result<Response> {
+    accounts::authorize_booking(&user, id).await?;
+    Ok(database(move || store::save(Some(id), booking, user.0), 200).await)
 }
-async fn save(id: Option<i64>, req: Request) -> Response {
-    let key = owner(&req);
-    let bytes = laravel::axum::body::to_bytes(req.into_http().into_body(), 8192).await;
-    database(
-        move || {
-            let key = key?;
-            let bytes = bytes.map_err(|_| Failure(413, "入力が長すぎます。"))?;
-            let b: Booking = serde_json::from_slice(&bytes)
-                .map_err(|_| Failure(422, "入力内容を確認してください。"))?;
-            store::save(id, b, key)
-        },
-        if id.is_some() { 200 } else { 201 },
-    )
-    .await
-}
-async fn cancel(Params(id): Params<i64>, req: Request) -> Response {
-    database(move || store::cancel(id, owner(&req)?), 200).await
+async fn cancel(Params(id): Params<i64>, user: Authenticated<User>) -> laravel::Result<Response> {
+    accounts::authorize_booking(&user, id).await?;
+    Ok(database(move || store::cancel(id, user.id), 200).await)
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    store::init()?;
+    let key = store::init()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        anyhow::ensure!(
+            args.len() == 2 && args[0] == "promote",
+            "Usage: labdeck promote EMAIL"
+        );
+        let changed = store::open()?.execute(
+            "UPDATE users SET role='admin' WHERE email=?",
+            [args[1].trim()],
+        )?;
+        anyhow::ensure!(changed == 1, "そのメールアドレスの利用者が見つかりません。");
+        println!("管理者権限を付与しました。");
+        return Ok(());
+    }
     let app = Application::configure()
+        .with_services(|app| {
+            app.instance(Users);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<Users>().discover(env!("CARGO_CRATE_NAME"));
+        })
+        .with_config(move |config, _| {
+            config.app.key.get_or_insert(key);
+            config
+                .mail
+                .queue_connection
+                .get_or_insert_with(|| "sync".into());
+            config.session.driver = laravel::config::session::Driver::File;
+            config.session.files = store::path().with_extension("sessions");
+            config.session.cookie = "labdeck_session".into();
+        })
         .with_middleware(|middleware, _| {
             let mut hosts = vec![
                 "localhost".to_owned(),
@@ -74,13 +111,15 @@ async fn main() -> anyhow::Result<()> {
         })
         .with_routing(|routing, _| {
             routing.health("/up").routes(|r| {
-                r.get("/", || async {
-                    Response::new(include_str!("../public/index.html"))
-                        .with_header("content-type", "text/html; charset=utf-8")
-                });
+                r.get("/", home);
+                r.get("/login", login_page);
                 r.get("/style.css", || async {
                     Response::new(include_str!("../public/style.css"))
                         .with_header("content-type", "text/css; charset=utf-8")
+                });
+                r.get("/account.js", || async {
+                    Response::new(include_str!("../public/account.js"))
+                        .with_header("content-type", "text/javascript; charset=utf-8")
                 });
                 r.get("/app.js", || async {
                     Response::new(include_str!("../public/app.js"))
@@ -90,13 +129,39 @@ async fn main() -> anyhow::Result<()> {
                     Response::new(&include_bytes!("../public/microscopes.jpg")[..])
                         .with_header("content-type", "image/jpeg")
                 });
-                r.get("/api/state/{day}", state);
-                r.post("/api/bookings", reserve);
-                r.put("/api/bookings/{id}", update);
-                r.delete("/api/bookings/{id}", cancel);
+            });
+            routing.web(|r| {
+                r.get("/reset-password/{token}", identity::reset_page);
+                r.get("/auth/{provider}/redirect", identity::social_start);
+                r.get("/auth/{provider}/callback", identity::callback);
+                r.post("/api/forgot-password", identity::forgot)
+                    .middleware(Throttle::per_minute(5).bucket("recovery"));
+                r.post("/api/reset-password", identity::reset)
+                    .middleware(Throttle::per_minute(10).bucket("reset"));
+                r.get("/api/session", accounts::session);
+                r.post("/api/register", accounts::register)
+                    .middleware(Throttle::per_minute(10).bucket("register"));
+                r.post("/api/login", accounts::login)
+                    .middleware(Throttle::per_minute(10).bucket("login"));
+                r.middleware(Authenticate).group(|r| {
+                    r.post("/api/verify-email", identity::send_verification)
+                        .middleware(Throttle::per_minute(3).bucket("verify"));
+                    r.get("/verify-email/{id}/{hash}", identity::verify);
+                    r.get("/after-login", after_login);
+                    r.post("/api/logout", accounts::logout);
+                    r.put("/api/password", accounts::change_password)
+                        .middleware(Throttle::per_minute(10).bucket("password"));
+                    r.post("/api/bookings/claim", accounts::claim);
+                    r.put("/api/instruments/{id}/maintenance", accounts::maintenance);
+                    r.get("/api/state/{day}", state);
+                    r.post("/api/bookings", reserve);
+                    r.put("/api/bookings/{id}", update);
+                    r.delete("/api/bookings/{id}", cancel);
+                });
             });
         })
         .create();
+    let _logger = app.init_logging()?;
     app.serve(std::env::var("LAB_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into()))
         .await?;
     Ok(())

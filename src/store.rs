@@ -24,18 +24,18 @@ impl From<rusqlite::Error> for Failure {
 pub fn now() -> chrono::DateTime<FixedOffset> {
     Utc::now().with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap())
 }
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     std::env::var_os("LAB_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|| "data/lab.sqlite3".into())
 }
-fn open() -> rusqlite::Result<Connection> {
+pub fn open() -> rusqlite::Result<Connection> {
     let conn = Connection::open(path())?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
-pub fn init() -> anyhow::Result<()> {
+pub fn init() -> anyhow::Result<String> {
     if let Some(parent) = path().parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -43,6 +43,33 @@ pub fn init() -> anyhow::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("../database/schema.sql"))?;
+    if !tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bookings') WHERE name='user_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id);
+                          CREATE INDEX bookings_user ON bookings(user_id,day);",
+        )?;
+        tx.execute(
+            "UPDATE instruments SET description=? WHERE code='SEM-06' AND description=?",
+            params![
+                "電子光学系を使って試料表面を高倍率で観察する装置です。",
+                "電子光学系を点検中です。点検完了まで予約受付を停止しています。"
+            ],
+        )?;
+    }
+    use laravel::crypt::{Cipher, Encrypter};
+    tx.execute(
+        "INSERT OR IGNORE INTO app_settings(name,value) VALUES('app_key',?)",
+        [Encrypter::generate_key(Cipher::Aes256Cbc)],
+    )?;
+    let key = tx.query_one(
+        "SELECT value FROM app_settings WHERE name='app_key'",
+        [],
+        |r| r.get(0),
+    )?;
     if tx.query_one("SELECT count(*) FROM instruments", [], |r| {
         r.get::<_, i64>(0)
     })? == 0
@@ -65,7 +92,7 @@ pub fn init() -> anyhow::Result<()> {
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(key)
 }
 fn date(day: &str) -> Result<NaiveDate> {
     NaiveDate::parse_from_str(day, "%Y-%m-%d")
@@ -73,16 +100,16 @@ fn date(day: &str) -> Result<NaiveDate> {
         .filter(|d| d.to_string() == day)
         .ok_or(Failure(422, "日付を確認してください。"))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, laravel::validation::Validate)]
 pub struct Booking {
     pub instrument: i64,
     pub day: String,
     pub start: i32,
     pub finish: i32,
-    pub researcher: String,
+
     pub purpose: String,
 }
-pub fn save(id: Option<i64>, b: Booking, owner: String) -> Result<Value> {
+pub fn save(id: Option<i64>, b: Booking, user: crate::accounts::User) -> Result<Value> {
     let day = date(&b.day)?;
     let current = now();
     if day < current.date_naive()
@@ -102,17 +129,10 @@ pub fn save(id: Option<i64>, b: Booking, owner: String) -> Result<Value> {
             "08:00〜20:00 の範囲で、30分単位の時間帯を指定してください。",
         ));
     }
-    let name = b.researcher.trim();
+    let name = &user.name;
     let purpose = b.purpose.trim();
-    if name.is_empty()
-        || purpose.is_empty()
-        || name.chars().count() > 40
-        || purpose.chars().count() > 160
-    {
-        return Err(Failure(
-            422,
-            "予約者名（40文字以内）と利用目的（160文字以内）を入力してください。",
-        ));
+    if purpose.is_empty() || purpose.chars().count() > 160 {
+        return Err(Failure(422, "利用目的（160文字以内）を入力してください。"));
     }
     let mut conn = open()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -124,22 +144,22 @@ pub fn save(id: Option<i64>, b: Booking, owner: String) -> Result<Value> {
         return Err(Failure(404, "装置が見つかりません。"));
     }
     if let Some(id) = id {
-        remove_editable(&tx, id, &owner)?;
+        remove_editable(&tx, id, user.id)?;
     }
-    tx.execute("INSERT INTO bookings(id,instrument,day,start,finish,researcher,purpose,owner) VALUES(?,?,?,?,?,?,?,?)",
-        params![id,b.instrument,b.day,b.start,b.finish,name,purpose,owner])?;
+    tx.execute("INSERT INTO bookings(id,instrument,day,start,finish,researcher,purpose,user_id,owner) VALUES(?,?,?,?,?,?,?,?,'')",
+        params![id,b.instrument,b.day,b.start,b.finish,name,purpose,user.id])?;
     let saved_id = tx.last_insert_rowid();
     tx.commit()?;
     Ok(json!({"id":saved_id}))
 }
-pub fn cancel(id: i64, owner: String) -> Result<Value> {
-    remove_editable(&open()?, id, &owner)?;
+pub fn cancel(id: i64, owner: i64) -> Result<Value> {
+    remove_editable(&open()?, id, owner)?;
     Ok(json!({"ok":true}))
 }
-fn remove_editable(conn: &Connection, id: i64, owner: &str) -> Result<()> {
+fn remove_editable(conn: &Connection, id: i64, owner: i64) -> Result<()> {
     let current = now();
     let changed = conn.execute(
-        "DELETE FROM bookings WHERE id=? AND owner=? AND (day>? OR (day=? AND start>=?))",
+        "DELETE FROM bookings WHERE id=? AND user_id=? AND (day>? OR (day=? AND start>=?))",
         params![
             id,
             owner,
@@ -153,7 +173,7 @@ fn remove_editable(conn: &Connection, id: i64, owner: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn state(day: String, owner: String) -> Result<Value> {
+pub fn state(day: String, owner: i64) -> Result<Value> {
     date(&day)?;
     let mut conn = open()?;
     let tx = conn.transaction()?;
@@ -163,7 +183,7 @@ pub fn state(day: String, owner: String) -> Result<Value> {
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let current = now();
     let today = current.date_naive().to_string();
-    let bookings=tx.prepare("SELECT id,instrument,day,start,finish,researcher,purpose,owner=? FROM bookings WHERE day=? OR day=? OR owner=? ORDER BY day,start,id")?
+    let bookings=tx.prepare("SELECT id,instrument,day,start,finish,researcher,purpose,COALESCE(user_id=?,0) FROM bookings WHERE day=? OR day=? OR user_id=? ORDER BY day,start,id")?
         .query_map(params![owner,day,today,owner],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"instrument":r.get::<_,i64>(1)?,"day":r.get::<_,String>(2)?,
             "start":r.get::<_,i32>(3)?,"finish":r.get::<_,i32>(4)?,"researcher":r.get::<_,String>(5)?,
